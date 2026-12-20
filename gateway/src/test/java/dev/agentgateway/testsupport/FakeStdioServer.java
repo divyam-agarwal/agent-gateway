@@ -4,6 +4,9 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -31,8 +34,13 @@ import tools.jackson.databind.node.ObjectNode;
  * {@code FAKE_INIT_DELAY_MS} if set), {@code tools/list} (two pages linked by {@code nextCursor}:
  * {@code read_text_file} and {@code files.read}, then {@code write_file}), {@code tools/call}
  * (refused with {@code -32600} unless {@code initialize} and {@code notifications/initialized} were
- * seen; tool {@code die} exits; any other tool answers with its name, arguments, this process's pid
- * and how many {@code initialize} requests it has seen).
+ * seen; tool {@code die} exits; any other tool first sleeps {@code arguments.sleepMs} if given, then
+ * answers with its name, arguments, this process's pid and how many {@code initialize} requests it
+ * has seen).
+ *
+ * <p>Environment: {@code FAKE_TOOLS} (comma-separated names) replaces the two-page tool list with one
+ * page of those tools; {@code FAKE_RECORD} names a file to which every line received on stdin is
+ * appended verbatim, before it is handled, so tests can assert exactly what reached the server.
  */
 public final class FakeStdioServer {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
@@ -49,7 +57,12 @@ public final class FakeStdioServer {
     public static void main(String[] args) throws Exception {
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
+        String record = System.getenv("FAKE_RECORD");
         while ((line = in.readLine()) != null) {
+            if (record != null) {
+                Files.writeString(Path.of(record), line + "\n", StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
             JsonNode msg = MAPPER.readTree(line);
             if (!msg.has("method")) {
                 CompletableFuture<JsonNode> waiter = AWAITING.remove(msg.get("id").asString());
@@ -110,6 +123,16 @@ public final class FakeStdioServer {
                             + "\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}"));
                 }
                 case "tools/list" -> {
+                    String only = System.getenv("FAKE_TOOLS");
+                    if (only != null) {
+                        ObjectNode page = MAPPER.createObjectNode();
+                        var tools = page.putArray("tools");
+                        for (String name : only.split(",")) {
+                            tools.addObject().put("name", name).putObject("inputSchema").put("type", "object");
+                        }
+                        reply(id, page);
+                        return;
+                    }
                     boolean secondPage = params != null && "page-2".equals(params.path("cursor").asString(null));
                     reply(id, MAPPER.readTree(secondPage
                             ? "{\"tools\":[{\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\"}}]}"
@@ -125,6 +148,8 @@ public final class FakeStdioServer {
                     }
                     String tool = params.get("name").asString();
                     if ("die".equals(tool)) Runtime.getRuntime().halt(3);
+                    JsonNode sleep = params.path("arguments").path("sleepMs");
+                    if (sleep.isNumber()) Thread.sleep(sleep.asLong());
                     ObjectNode result = MAPPER.createObjectNode();
                     result.putArray("content").addObject().put("type", "text").put("text", "called " + tool);
                     ObjectNode structured = result.putObject("structuredContent");

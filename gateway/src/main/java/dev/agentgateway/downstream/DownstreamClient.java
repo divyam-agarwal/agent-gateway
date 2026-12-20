@@ -158,9 +158,18 @@ public class DownstreamClient {
      * a gateway {@code ErrorResponse} with a null id ({@code -32001}/{@code -32002}/{@code -32003}).
      */
     public JsonRpcMessage callTool(String toolName, JsonNode arguments) {
+        return callTool(toolName, arguments, null);
+    }
+
+    /**
+     * As {@link #callTool(String, JsonNode)}, also forwarding the agent's {@code _meta} (e.g. a
+     * progress token) as given. {@code arguments} and {@code meta} are sent unchanged; null omits them.
+     */
+    public JsonRpcMessage callTool(String toolName, JsonNode arguments, JsonNode meta) {
         ObjectNode params = JSON.objectNode();
         params.put("name", toolName);
         if (arguments != null) params.set("arguments", arguments);
+        if (meta != null) params.set("_meta", meta);
         CompletableFuture<JsonRpcMessage> answer = sendIfReady("tools/call", params);
         return answer == null ? unavailable() : await(answer);
     }
