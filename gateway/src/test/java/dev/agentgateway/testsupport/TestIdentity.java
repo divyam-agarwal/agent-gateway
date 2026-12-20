@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.test.context.DynamicPropertyRegistry;
 
 /**
@@ -39,6 +40,7 @@ public final class TestIdentity {
     public static final URI RESOURCE_ID = URI.create("https://gateway.test.invalid/mcp");
 
     private static final Map<String, RSAKey> KEYS = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> JWKS_REQUESTS = new ConcurrentHashMap<>();
     private static final HttpServer JWKS_SERVER = startJwksServer();
 
     private TestIdentity() {}
@@ -63,6 +65,11 @@ public final class TestIdentity {
     /** A fresh key published by no JWKS, for forged-signature tests. */
     public static RSAKey strayKey() {
         return generateKey("stray");
+    }
+
+    /** How many times the JWKS endpoint has served this tenant's key set. */
+    public static int jwksRequests(String tenantId) {
+        return JWKS_REQUESTS.computeIfAbsent(tenantId, t -> new AtomicInteger()).get();
     }
 
     /** The public JWK Set document for a tenant, as the JWKS endpoint serves it. */
@@ -186,6 +193,7 @@ public final class TestIdentity {
             HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
             server.createContext("/jwks/", exchange -> {
                 String tenantId = exchange.getRequestURI().getPath().substring("/jwks/".length());
+                JWKS_REQUESTS.computeIfAbsent(tenantId, t -> new AtomicInteger()).incrementAndGet();
                 byte[] body = jwksJson(tenantId).getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, body.length);

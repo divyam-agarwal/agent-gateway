@@ -16,6 +16,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.core.Authentication;
@@ -144,6 +145,21 @@ class TokenValidationTest {
         // Claims acme's issuer but is signed with globex's (genuine, published) key.
         String crossTenant = acme().signingKey(TestIdentity.keyOf("globex")).build();
         assertThatThrownBy(() -> authenticate(crossTenant)).isInstanceOf(InvalidBearerTokenException.class);
+    }
+
+    /** Random kids force refetches (key rotation); they must not turn the gateway into a JWKS flooder. */
+    @Test void unknownKidRefetchesAreRateLimited() {
+        TenantJwtDecoders fresh = new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("ratelimit"))));
+        String issuer = TestIdentity.issuer("ratelimit");
+        int before = TestIdentity.jwksRequests("ratelimit");
+        authenticate(fresh, issuer, TestIdentity.token("ratelimit", "alice", "coding-agent"));
+        for (int i = 0; i < 20; i++) {
+            String randomKid = TestIdentity.builder("ratelimit", "alice", "coding-agent").kid("kid-" + UUID.randomUUID()).build();
+            assertThatThrownBy(() -> authenticate(fresh, issuer, randomKid)).isInstanceOf(InvalidBearerTokenException.class);
+        }
+        assertThat(TestIdentity.jwksRequests("ratelimit") - before).isBetween(1, 2);
+        // Cached keys keep serving genuine tokens while refetches are being refused.
+        authenticate(fresh, issuer, TestIdentity.token("ratelimit", "bob", "coding-agent"));
     }
 
     @Test void realmRolesAreExtracted() {

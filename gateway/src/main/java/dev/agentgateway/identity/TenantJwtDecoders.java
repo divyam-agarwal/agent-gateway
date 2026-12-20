@@ -1,6 +1,12 @@
 package dev.agentgateway.identity;
 
 import dev.agentgateway.identity.IdentityProperties.Tenant;
+import com.nimbusds.jose.jwk.source.JWKSource;
+import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jose.util.DefaultResourceRetriever;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -28,12 +34,16 @@ import org.springframework.stereotype.Component;
  *
  * <p>Each tenant's decoder is built once, here, and fetches its JWK Set lazily on first use (then
  * caches it; an unknown {@code kid} triggers a refetch). A tenant whose JWKS endpoint is down does
- * not stop startup or affect other tenants; its tokens are refused until the keys load. Key
- * fetches use Spring Security's default HTTP client, which times out after 30 s (connect and read),
- * so a hung JWKS endpoint delays that tenant's requests but cannot block them forever.
+ * not stop startup or affect other tenants; its tokens are refused until the keys load (subject to
+ * the refetch rate limit, see {@link #jwkSource}).
  */
 @Component
 public final class TenantJwtDecoders implements AuthenticationManagerResolver<String> {
+    static final long JWKS_CACHE_TTL_MS = 5 * 60 * 1000L;
+    static final long JWKS_MIN_REFETCH_MS = 30_000L;
+    static final int JWKS_HTTP_TIMEOUT_MS = 5_000;
+    static final int JWKS_MAX_BYTES = 256 * 1024;
+
     private final Map<String, AuthenticationManager> byIssuer;
 
     public TenantJwtDecoders(IdentityProperties properties) {
@@ -50,7 +60,7 @@ public final class TenantJwtDecoders implements AuthenticationManagerResolver<St
     }
 
     private static JwtDecoder decoder(Tenant tenant, IdentityProperties properties) {
-        NimbusJwtDecoder nimbus = NimbusJwtDecoder.withJwkSetUri(tenant.jwksUri().toString())
+        NimbusJwtDecoder nimbus = NimbusJwtDecoder.withJwkSource(jwkSource(tenant))
                 .jwsAlgorithm(SignatureAlgorithm.RS256)
                 .build();
         nimbus.setJwtValidator(TokenValidators.forTenant(tenant, properties.resourceId()));
@@ -61,11 +71,35 @@ public final class TenantJwtDecoders implements AuthenticationManagerResolver<St
             } catch (BadJwtException e) {
                 throw e;
             } catch (JwtException e) {
-                // Keys could not be fetched. Refuse the token as invalid (401) rather than let it
+                // Keys could not be fetched (endpoint down, or refetch rate-limited). Refuse the token as invalid (401) rather than let it
                 // surface as a server error: fail closed, and the agent may retry later.
                 throw new BadJwtException("signing keys for tenant " + tenant.id() + " are unavailable", e);
             }
         };
+    }
+
+    /**
+     * The tenant's keys, fetched from its configured {@code jwks-uri} only, lazily, and cached for
+     * {@link #JWKS_CACHE_TTL_MS}. A token with an unknown {@code kid} forces a refetch (key
+     * rotation), so refetches are rate-limited: at most two fetches per {@link #JWKS_MIN_REFETCH_MS}
+     * per tenant. Without the limit, anyone could send tokens with random {@code kid}s and make the
+     * gateway hit Keycloak on every request. (Spring's {@code withJwkSetUri} builder turns Nimbus's
+     * rate limiting off, hence this source is built here.) Fetches time out after
+     * {@link #JWKS_HTTP_TIMEOUT_MS} and bodies are capped at {@link #JWKS_MAX_BYTES}.
+     */
+    private static JWKSource<SecurityContext> jwkSource(Tenant tenant) {
+        URL url;
+        try {
+            url = tenant.jwksUri().toURL();
+        } catch (MalformedURLException e) {
+            throw new IllegalArgumentException("tenant " + tenant.id() + ": jwks-uri is not a URL", e);
+        }
+        return JWKSourceBuilder.<SecurityContext>create(url,
+                        new DefaultResourceRetriever(JWKS_HTTP_TIMEOUT_MS, JWKS_HTTP_TIMEOUT_MS, JWKS_MAX_BYTES))
+                .cache(JWKS_CACHE_TTL_MS, JWKSourceBuilder.DEFAULT_CACHE_REFRESH_TIMEOUT)
+                .refreshAheadCache(false)
+                .rateLimited(JWKS_MIN_REFETCH_MS)
+                .build();
     }
 
     /**
