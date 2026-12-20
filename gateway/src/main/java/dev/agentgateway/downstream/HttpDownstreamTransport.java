@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -77,6 +78,9 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     private static final Duration DELETE_TIMEOUT = Duration.ofSeconds(5);
     /** Longest timeout honoured; larger values (or overflowing ones) are clamped. */
     private static final Duration MAX_TIMEOUT = Duration.ofDays(1);
+    /** Notification/response POSTs in flight per transport; beyond this, one-way sends are dropped. */
+    static final int MAX_ONE_WAY_IN_FLIGHT = 64;
+    private static final String INITIALIZED = "notifications/initialized";
 
     /** Request timeouts for all HTTP transports; cancelled timers are removed so answered calls hold no memory. */
     private static final ScheduledThreadPoolExecutor TIMEOUTS = newTimeoutScheduler();
@@ -106,12 +110,14 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     private final Object lifecycle = new Object();
     private volatile boolean started;
     private volatile boolean closed;
+    /** Bounds concurrent notification/response POSTs, so a slow downstream cannot pile them up. */
+    private final Semaphore oneWaySlots = new Semaphore(MAX_ONE_WAY_IN_FLIGHT);
     /**
-     * Tail of the notification/response send queue. Never completes exceptionally. Each request waits
-     * for the sends queued before it, so e.g. {@code notifications/initialized} reaches the server
-     * before the requests the caller issues after it. Guarded by {@link #lifecycle}.
+     * Completes (never exceptionally) once the latest {@code notifications/initialized} POST has
+     * finished. Requests wait for it, so the lifecycle notification reaches the server before the
+     * requests issued after it; all other one-way sends are unordered and never delay requests.
      */
-    private CompletableFuture<Void> oneWayTail = CompletableFuture.completedFuture(null);
+    private volatile CompletableFuture<Void> initializedSent = CompletableFuture.completedFuture(null);
 
     public HttpDownstreamTransport(URI endpoint, HttpClient client, int maxMessageBytes) {
         if (maxMessageBytes <= 0) throw new IllegalArgumentException("maxMessageBytes must be positive");
@@ -158,10 +164,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
             return future;
         }
         String body = codec.write(new Request(JsonNodeFactory.instance.numberNode(id), method, params));
-        CompletableFuture<Void> sendsBefore;
-        synchronized (lifecycle) {
-            sendsBefore = oneWayTail;
-        }
+        CompletableFuture<Void> sendsBefore = initializedSent;
         try {
             exchanges.execute(() -> exchange(call, body, sendsBefore));
         } catch (RejectedExecutionException e) {
@@ -232,7 +235,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
             // Aborted by timeout, close() or cancellation; the call is already complete.
             finish(call, unavailable());
         } catch (ExecutionException e) {
-            finish(call, unavailable()); // unreachable: the send queue never completes exceptionally
+            finish(call, unavailable()); // unreachable: initializedSent never completes exceptionally
         } catch (IOException | RuntimeException e) {
             if (!call.future.isDone()) {
                 log.warn("request to downstream {} failed: {}", endpoint, sanitize(e.toString()));
@@ -247,8 +250,9 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
         if (status == 404 && sentSession != null) {
             boolean lost = sessionId.compareAndSet(sentSession, null);
             log.warn("downstream {} no longer knows our session (HTTP 404); session cleared", endpoint);
-            finish(call, unavailable());
+            // Restart listeners first, so whoever sees this call fail already sees the restart signal.
             if (lost) fireRestart();
+            finish(call, unavailable());
             return;
         }
         if (status < 200 || status > 299) {
@@ -376,18 +380,37 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
 
     // ---- one-way sends and session teardown ----------------------------------------------------
 
-    /** Queues a notification or response; sent in order on a virtual thread, failures logged. */
+    /**
+     * POSTs a notification or response on its own virtual thread; failures are logged. At most
+     * {@link #MAX_ONE_WAY_IN_FLIGHT} are in flight; past that the message is dropped with a WARN, so a
+     * chatty caller and a slow downstream cannot grow memory or threads without bound.
+     */
     private void sendOneWay(JsonRpcMessage message) {
         String kind = message.getClass().getSimpleName();
         if (!started || closed) {
             log.warn("downstream {} transport is not open; dropping outbound {}", endpoint, kind);
             return;
         }
+        if (!oneWaySlots.tryAcquire()) {
+            log.warn("{} one-way sends already in flight to downstream {}; dropping outbound {}",
+                    MAX_ONE_WAY_IN_FLIGHT, endpoint, kind);
+            return;
+        }
         String body = codec.write(message);
-        synchronized (lifecycle) {
-            oneWayTail = oneWayTail
-                    .thenRunAsync(() -> postOneWay(body, kind), exchanges)
-                    .handle((v, e) -> null);
+        var done = new CompletableFuture<Void>();
+        if (message instanceof Notification n && INITIALIZED.equals(n.method())) initializedSent = done;
+        try {
+            exchanges.execute(() -> {
+                try {
+                    postOneWay(body, kind);
+                } finally {
+                    oneWaySlots.release();
+                    done.complete(null);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            oneWaySlots.release();
+            done.complete(null);
         }
     }
 

@@ -469,11 +469,59 @@ class HttpDownstreamTransportTest {
         assertThat(recorded).isEmpty();
     }
 
+    private long notificationPosts() {
+        return posts().stream().filter(r -> !MAPPER.readTree(r.body()).has("id")).count();
+    }
+
+    @Test @Timeout(20) void slowNotificationsDoNotDelayRequests() throws Exception {
+        handler = (ex, body) -> {
+            if (!MAPPER.readTree(body).has("id")) {
+                try {
+                    Thread.sleep(2000); // slow to acknowledge notifications
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            defaultHandler(ex, body);
+        };
+        startTransport(stubEndpoint());
+        for (int i = 0; i < 5; i++) t.notify("notifications/progress", obj("i", i));
+        long start = System.nanoTime();
+        assertThat(result(t.request("ping", null, SECONDS_5))).isEqualTo(MAPPER.createObjectNode());
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1500));
+    }
+
+    @Test @Timeout(20) void oneWaySendsBeyondCapAreDropped() throws Exception {
+        handler = (ex, body) -> {
+            if (!MAPPER.readTree(body).has("id")) {
+                try {
+                    release.await(); // hold every notification in flight
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            defaultHandler(ex, body);
+        };
+        startTransport(stubEndpoint());
+        for (int i = 0; i <= HttpDownstreamTransport.MAX_ONE_WAY_IN_FLIGHT; i++) {
+            t.notify("notifications/progress", obj("i", i));
+        }
+        long deadline = System.nanoTime() + SECONDS_5.toNanos();
+        while (notificationPosts() < HttpDownstreamTransport.MAX_ONE_WAY_IN_FLIGHT && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        Thread.sleep(300); // give a wrongly admitted 65th send time to arrive
+        assertThat(notificationPosts()).isEqualTo(HttpDownstreamTransport.MAX_ONE_WAY_IN_FLIGHT);
+        // Requests are unaffected by the held notifications.
+        assertThat(result(t.request("ping", null, SECONDS_5))).isEqualTo(MAPPER.createObjectNode());
+    }
+
     @Test void respondPostsResponseWithSession() throws Exception {
         startTransport(stubEndpoint());
         result(t.request("initialize", initializeParams(), SECONDS_5));
         t.respond(new Response(MAPPER.getNodeFactory().stringNode("srv-1"), obj("roots", List.of())));
-        result(t.request("ping", null, SECONDS_5)); // ordered after the response
+        long deadline = System.nanoTime() + SECONDS_5.toNanos();
+        while (posts().size() < 2 && System.nanoTime() < deadline) Thread.sleep(20);
         Recorded reply = posts().get(1);
         assertThat(MAPPER.readTree(reply.body()).get("id").asString()).isEqualTo("srv-1");
         assertThat(reply.headers().getFirst("Mcp-Session-Id")).isEqualTo("s-123");
