@@ -21,6 +21,10 @@ gateway:
   # Trusted Keycloak realms: [{id, issuer, jwks-uri}]. A token's iss must equal one issuer exactly;
   # keys are fetched only from that tenant's jwks-uri. Empty: no token is accepted.
   tenants: []
+  sessions:
+    # Live MCP sessions one principal (tenant, user, agent) may hold; initialize beyond it is HTTP 429.
+    # The global cap (10 000) applies on top.
+    per-principal-max: 10
   downstreams:
     - id: fs
       transport: STDIO

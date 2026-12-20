@@ -84,6 +84,8 @@ class DownstreamTrafficTest {
 
     @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
         TestIdentity.register(r, "test");
+        // Every test here is one principal and few end their sessions; its cap is SessionBindingTest's subject.
+        r.add("gateway.sessions.per-principal-max", () -> "1000");
     }
 
     private static String token() {

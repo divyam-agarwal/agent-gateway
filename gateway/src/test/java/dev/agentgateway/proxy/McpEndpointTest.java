@@ -85,9 +85,13 @@ class McpEndpointTest {
         }
     }
 
-    /** A low cap so the limit can be reached over HTTP; the production cap is tested in SessionManagerTest. */
+    /**
+     * A low global cap so the limit can be reached over HTTP; the production cap is tested in
+     * SessionManagerTest. Every request here is one principal, so its own cap must not come first
+     * (the per-principal cap is tested in SessionBindingTest).
+     */
     static SessionManager sessions() {
-        return new SessionManager(Clock.systemUTC(), TEST_SESSION_CAP, SessionManager.IDLE_TIMEOUT);
+        return new SessionManager(Clock.systemUTC(), TEST_SESSION_CAP, TEST_SESSION_CAP + 1, SessionManager.IDLE_TIMEOUT);
     }
 
     @AfterAll static void stopFake() throws IOException {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import dev.agentgateway.downstream.DownstreamRegistry;
+import dev.agentgateway.identity.CallerIdentity;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
 import java.io.IOException;
 import java.time.Duration;
@@ -14,7 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 class AgentEventStreamsTest {
-    private final SessionManager sessions = new SessionManager();
+    private static final CallerIdentity OWNER = new CallerIdentity("acme", "alice", "coding-agent");
+    private final SessionManager sessions = new SessionManager(new SessionProperties(null));
     private final DownstreamRegistry registry = new DownstreamRegistry(List.of());
     private final AgentEventStreams streams = new AgentEventStreams(sessions, new ToolCatalog(registry), registry,
             Duration.ofMillis(250), Duration.ofHours(1));
@@ -49,8 +51,8 @@ class AgentEventStreamsTest {
     private static final Notification LIST_CHANGED = new Notification("notifications/tools/list_changed", null);
 
     @Test void brokenStreamIsRemovedAndOthersStillReceive() {
-        String a = sessions.create("2025-11-25").id();
-        String b = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
+        String b = sessions.create("2025-11-25", OWNER).id();
         TestEmitter broken = new TestEmitter(true);
         TestEmitter healthy = new TestEmitter(false);
         streams.register(a, broken);
@@ -70,8 +72,8 @@ class AgentEventStreamsTest {
     }
 
     @Test void newStreamReplacesTheSessionsOldOneAndSendTargetsOnlyThatSession() {
-        String a = sessions.create("2025-11-25").id();
-        String b = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
+        String b = sessions.create("2025-11-25", OWNER).id();
         TestEmitter old = new TestEmitter(false);
         TestEmitter ea = new TestEmitter(false);
         TestEmitter eb = new TestEmitter(false);
@@ -89,7 +91,7 @@ class AgentEventStreamsTest {
 
     /** Concurrent registrations for one session leave exactly one live stream, and it receives events. */
     @Test void concurrentRegistrationsLeaveExactlyOneLiveStream() throws Exception {
-        String a = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
         List<TestEmitter> emitters = new java.util.ArrayList<>();
         for (int i = 0; i < 20; i++) emitters.add(new TestEmitter(false));
         var start = new java.util.concurrent.CountDownLatch(1);
@@ -117,7 +119,7 @@ class AgentEventStreamsTest {
 
     /** Payload text cannot start a new SSE line: the codec escapes line breaks inside JSON strings. */
     @Test void payloadCannotInjectSseFields() {
-        String a = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
         TestEmitter e = new TestEmitter(false);
         streams.register(a, e);
         var params = tools.jackson.databind.json.JsonMapper.builder().build().createObjectNode()
@@ -132,7 +134,7 @@ class AgentEventStreamsTest {
     }
 
     @Test void sessionEndCompletesItsStream() {
-        String a = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
         TestEmitter e = new TestEmitter(false);
         streams.register(a, e);
         sessions.terminate(a);
@@ -142,7 +144,7 @@ class AgentEventStreamsTest {
     }
 
     @Test void listChangedFromDownstreamsIsCoalescedIntoOneBroadcast() throws Exception {
-        String a = sessions.create("2025-11-25").id();
+        String a = sessions.create("2025-11-25", OWNER).id();
         TestEmitter e = new TestEmitter(false);
         streams.register(a, e);
         streams.toolsChanged("fs");

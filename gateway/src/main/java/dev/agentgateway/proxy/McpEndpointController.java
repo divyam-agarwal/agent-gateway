@@ -5,10 +5,13 @@ import static dev.agentgateway.jsonrpc.GatewayErrors.INVALID_PARAMS;
 import static dev.agentgateway.jsonrpc.GatewayErrors.INVALID_REQUEST;
 import static dev.agentgateway.jsonrpc.GatewayErrors.METHOD_NOT_PERMITTED;
 import static dev.agentgateway.jsonrpc.GatewayErrors.PARSE_ERROR;
+import static dev.agentgateway.jsonrpc.GatewayErrors.TOO_MANY_SESSIONS;
 import static dev.agentgateway.jsonrpc.GatewayErrors.error;
 
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
+import dev.agentgateway.identity.CallerAuthentication;
+import dev.agentgateway.identity.CallerIdentity;
 import dev.agentgateway.jsonrpc.JsonRpcCodec;
 import dev.agentgateway.jsonrpc.JsonRpcException;
 import dev.agentgateway.jsonrpc.JsonRpcMessage;
@@ -39,6 +42,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -64,6 +68,11 @@ import tools.jackson.databind.node.ObjectNode;
  * an event stream: the call's progress (at most {@value #MAX_RELAYED_PROGRESS} events, under the
  * agent's own token), then the response, then the stream closes. {@code GET /mcp} opens (or replaces)
  * the session's one notification stream ({@link AgentEventStreams}).
+ *
+ * <p>Sessions are bound to their principal (ADR-0006): every lookup of an agent-supplied session id
+ * goes through {@link SessionManager#findOwned} with the authenticated caller, so a session owned by
+ * anyone else is answered by the very same 404 as an unknown id, and no request can use, stream
+ * from or end another principal's session.
  */
 @RestController
 public class McpEndpointController {
@@ -115,11 +124,12 @@ public class McpEndpointController {
             Optional<String> sessionId = singleHeader(request, SESSION_HEADER, id);
             Verdict verdict = MethodVerdicts.forAgentMessage(message);
             log.debug("agent {} {}: verdict {}", kind(message), safe(methodOf(message)), verdict);
+            CallerIdentity caller = caller();
 
             if (message instanceof Request r && "initialize".equals(r.method())) {
-                return initialize(r, sessionId);
+                return initialize(r, sessionId, caller);
             }
-            requireLiveSession(sessionId, id);
+            requireLiveSession(sessionId, id, caller);
             if (verdict == Verdict.CALL_TOOL && message instanceof Request r
                     && acceptsEventStream(request) && hasProgressToken(r)) {
                 return streamToolCall(r, response);
@@ -144,11 +154,13 @@ public class McpEndpointController {
                         "GET /mcp requires Accept: text/event-stream");
             }
             requireSupportedProtocolHeader(request, null);
-            McpSession session = requireLiveSession(singleHeader(request, SESSION_HEADER, null), null);
+            CallerIdentity caller = caller();
+            McpSession session = requireLiveSession(singleHeader(request, SESSION_HEADER, null), null, caller);
             SseEmitter emitter = new SseEmitter(0L); // no timeout: it lives as long as the session
             streams.register(session.id(), emitter); // replaces (and completes) any earlier stream
             // Ended between the lookup and the registration: its end listener has already run.
-            if (sessions.find(session.id()).isEmpty()) streams.complete(session.id());
+            // (Owner checked again for uniformity; a session's owner never changes.)
+            if (sessions.findOwned(session.id(), caller).isEmpty()) streams.complete(session.id());
             return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-cache").body(emitter);
         } catch (Rejection e) {
             if (e.status == HttpStatus.METHOD_NOT_ALLOWED) response.setHeader(HttpHeaders.ALLOW, "GET, POST, DELETE");
@@ -162,7 +174,7 @@ public class McpEndpointController {
         try {
             requireSupportedProtocolHeader(request, null);
             Optional<String> sessionId = singleHeader(request, SESSION_HEADER, null);
-            McpSession session = requireLiveSession(sessionId, null);
+            McpSession session = requireLiveSession(sessionId, null, caller());
             sessions.terminate(session.id());
             return ResponseEntity.noContent().build();
         } catch (Rejection e) {
@@ -172,15 +184,19 @@ public class McpEndpointController {
 
     // ---- per-verdict handling --------------------------------------------------------------------
 
-    private ResponseEntity<byte[]> initialize(Request r, Optional<String> sessionId) throws Rejection {
+    private ResponseEntity<byte[]> initialize(Request r, Optional<String> sessionId, CallerIdentity caller)
+            throws Rejection {
         if (sessionId.isPresent()) {
-            requireLiveSession(sessionId, r.id()); // unknown id ⇒ 404 like any other request
+            requireLiveSession(sessionId, r.id(), caller); // unknown or foreign id ⇒ 404 like any other request
             throw new Rejection(HttpStatus.BAD_REQUEST, r.id(), INVALID_REQUEST, "Session is already initialized");
         }
         McpSession session;
         try {
             // Whatever version the agent asked for, we answer with the one we support (MCP lifecycle).
-            session = sessions.create(PROTOCOL_VERSION);
+            session = sessions.create(PROTOCOL_VERSION, caller);
+        } catch (SessionManager.PrincipalSessionLimitException e) {
+            log.warn("refused initialize: per-principal session limit reached for {}", safe(caller.toString()));
+            throw new Rejection(HttpStatus.TOO_MANY_REQUESTS, r.id(), TOO_MANY_SESSIONS, "Too many sessions");
         } catch (SessionManager.TooManySessionsException e) {
             log.warn("refused initialize: live session limit reached");
             throw new Rejection(HttpStatus.SERVICE_UNAVAILABLE, r.id(), DOWNSTREAM_UNAVAILABLE, "Too many sessions");
@@ -469,12 +485,28 @@ public class McpEndpointController {
         return values.stream().findFirst();
     }
 
-    private McpSession requireLiveSession(Optional<String> sessionId, JsonNode id) throws Rejection {
+    /**
+     * The caller's live session named by the header. Unknown, ended and foreign ids all take this one
+     * path to the same 404, so a response cannot tell another principal's session from no session.
+     */
+    private McpSession requireLiveSession(Optional<String> sessionId, JsonNode id, CallerIdentity caller)
+            throws Rejection {
         if (sessionId.isEmpty()) {
             throw new Rejection(HttpStatus.BAD_REQUEST, id, INVALID_REQUEST, "Missing Mcp-Session-Id header");
         }
-        return sessions.find(sessionId.get())
+        return sessions.findOwned(sessionId.get(), caller)
                 .orElseThrow(() -> new Rejection(HttpStatus.NOT_FOUND, id, INVALID_REQUEST, "Session not found"));
+    }
+
+    /**
+     * The authenticated caller. The security chain admits nothing else to {@code /mcp}; should that
+     * ever break, this fails the request (500) rather than serving a session without an owner check.
+     */
+    private static CallerIdentity caller() {
+        if (SecurityContextHolder.getContext().getAuthentication() instanceof CallerAuthentication auth) {
+            return auth.caller();
+        }
+        throw new IllegalStateException("no authenticated caller on /mcp");
     }
 
     // ---- output ----------------------------------------------------------------------------------
