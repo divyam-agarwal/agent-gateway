@@ -71,9 +71,11 @@ public final class TenantJwtDecoders implements AuthenticationManagerResolver<St
             } catch (BadJwtException e) {
                 throw e;
             } catch (JwtException e) {
-                // Keys could not be fetched (endpoint down, or refetch rate-limited). Refuse the token as invalid (401) rather than let it
-                // surface as a server error: fail closed, and the agent may retry later.
-                throw new BadJwtException("signing keys for tenant " + tenant.id() + " are unavailable", e);
+                // Anything else Nimbus could not get through: keys could not be fetched (endpoint down,
+                // or refetch rate-limited), or JOSE processing failed. Refuse the token as invalid (401)
+                // rather than let it surface as a server error: fail closed, and the agent may retry
+                // later. The message stays neutral because the cause varies; the cause is kept.
+                throw new BadJwtException("token could not be verified for tenant " + tenant.id(), e);
             }
         };
     }

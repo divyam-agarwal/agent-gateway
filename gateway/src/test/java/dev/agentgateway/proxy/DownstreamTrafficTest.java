@@ -8,6 +8,7 @@ import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.downstream.StdioDownstreamTransport;
 import dev.agentgateway.testsupport.FakeStdioServer;
+import dev.agentgateway.testsupport.TestIdentity;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
@@ -40,6 +41,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.convention.TestBean;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -69,6 +72,14 @@ class DownstreamTrafficTest {
 
     private final HttpClient sseClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private final List<AgentStream> openStreams = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
+        TestIdentity.register(r, "test");
+    }
+
+    private static String token() {
+        return TestIdentity.token("test", "alice", "test-agent");
+    }
 
     static DownstreamRegistry registry() {
         try {
@@ -103,6 +114,7 @@ class DownstreamTrafficTest {
         h.setContentType(MediaType.APPLICATION_JSON);
         h.set(HttpHeaders.ACCEPT, accept);
         if (sessionId != null) h.set(SESSION, sessionId);
+        h.setBearerAuth(token());
         return h;
     }
 
@@ -206,7 +218,8 @@ class DownstreamTrafficTest {
     }
 
     private HttpResponse<Stream<String>> get(HttpClient client, String session, String accept) throws Exception {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/mcp")).GET();
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/mcp")).GET()
+                .header("Authorization", "Bearer " + token());
         if (accept != null) b.header("Accept", accept);
         if (session != null) b.header(SESSION, session);
         return client.send(b.build(), HttpResponse.BodyHandlers.ofLines());

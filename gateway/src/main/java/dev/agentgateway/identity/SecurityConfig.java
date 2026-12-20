@@ -3,24 +3,80 @@ package dev.agentgateway.identity;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.server.resource.authentication.JwtIssuerAuthenticationManagerResolver;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.web.SecurityFilterChain;
 
 /**
- * TEMPORARY (M2 Task 1 only): the resource-server starter switches Spring Security on for the whole
- * app, and its default chain would demand HTTP Basic credentials on every request. Until Task 2
- * replaces this with the real {@code /mcp} bearer-token chain, every request is permitted, so the
- * gateway behaves exactly as in M1. Not to be released in this state.
+ * Who may reach what. Two filter chains, both stateless (no HTTP session, no cookies) and both
+ * deny-by-default for every dispatcher type (Spring Security 7 authorizes ASYNC and ERROR dispatches
+ * too, so the SSE {@code GET /mcp} and streamed {@code POST} responses stay behind the same rule):
+ *
+ * <ol>
+ *   <li><b>Public</b> ({@code /.well-known/**} and {@code /actuator/health}): exactly
+ *       {@code GET /actuator/health} and {@code GET /.well-known/oauth-protected-resource/mcp} are
+ *       open; anything else under these prefixes gets the 401 challenge. This chain has no
+ *       resource-server support on purpose: Spring Security 7's resource-server configurer always
+ *       installs its own RFC 9728 filter, which answers every
+ *       {@code /.well-known/oauth-protected-resource/**} path with a {@code resource} derived from the
+ *       request's Host header. Keeping {@code /.well-known/**} out of the API chain means that filter
+ *       never sees a request; {@link ResourceMetadataController} serves the document from
+ *       configuration instead.
+ *   <li><b>API</b> (everything else: {@code /mcp}, later {@code /admin/**}, unmapped paths, the error
+ *       page): a valid bearer token from one of the configured tenants. Tokens are read from the
+ *       {@code Authorization} header only ({@link DefaultBearerTokenResolver} defaults: no query or
+ *       form parameter), so they do not end up in access logs, proxies or browser history. The
+ *       token's {@code iss} picks the tenant via {@link TenantJwtDecoders}; an issuer outside the
+ *       allow-list is refused without any network call.
+ * </ol>
+ *
+ * <p>CSRF protection is off: it defends cookie- or session-authenticated browsers, and this
+ * application has neither (bearer tokens only, never sent automatically by a browser), so it would
+ * only turn some 401s into 403s. Every refusal goes through {@link BearerChallengeEntryPoint}.
+ *
+ * <p>Extension points: Task 3 adds the agent registry filter after bearer authentication in the API
+ * chain; Task 4 adds the {@code /admin/**} role rule there.
  */
 @Configuration
 @EnableConfigurationProperties(IdentityProperties.class)
 public class SecurityConfig {
+    static final String METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
+    static final String HEALTH_PATH = "/actuator/health";
 
     @Bean
-    SecurityFilterChain temporaryPermitAll(HttpSecurity http) throws Exception {
+    @Order(1)
+    SecurityFilterChain publicEndpoints(HttpSecurity http, BearerChallengeEntryPoint challenge) throws Exception {
         return http
-                .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
-                .csrf(csrf -> csrf.disable())
+                .securityMatcher("/.well-known/**", HEALTH_PATH)
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(HttpMethod.GET, METADATA_PATH, HEALTH_PATH).permitAll()
+                        .anyRequest().denyAll())
+                .exceptionHandling(e -> e.authenticationEntryPoint(challenge))
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .csrf(AbstractHttpConfigurer::disable)
+                .requestCache(AbstractHttpConfigurer::disable)
+                .build();
+    }
+
+    @Bean
+    @Order(2)
+    SecurityFilterChain api(HttpSecurity http, TenantJwtDecoders tenants, BearerChallengeEntryPoint challenge)
+            throws Exception {
+        return http
+                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+                .oauth2ResourceServer(rs -> rs
+                        .authenticationManagerResolver(new JwtIssuerAuthenticationManagerResolver(tenants))
+                        .bearerTokenResolver(new DefaultBearerTokenResolver())
+                        .authenticationEntryPoint(challenge))
+                .exceptionHandling(e -> e.authenticationEntryPoint(challenge))
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .csrf(AbstractHttpConfigurer::disable)
+                .requestCache(AbstractHttpConfigurer::disable)
                 .build();
     }
 }

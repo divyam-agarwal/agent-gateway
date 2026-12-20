@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT;
 
 import dev.agentgateway.mockcrm.MockCrmApplication;
+import dev.agentgateway.testsupport.TestIdentity;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
@@ -93,6 +94,7 @@ class EndToEndTest {
     }
 
     @DynamicPropertySource static void downstreams(DynamicPropertyRegistry registry) {
+        TestIdentity.register(registry, "test");
         registry.add("gateway.downstreams[0].id", () -> "fs");
         registry.add("gateway.downstreams[0].transport", () -> "STDIO");
         registry.add("gateway.downstreams[0].command[0]", FS_BIN::toString);
@@ -103,11 +105,21 @@ class EndToEndTest {
                 () -> "http://127.0.0.1:" + crm.getEnvironment().getProperty("local.server.port") + "/mcp");
     }
 
-    @BeforeEach void connect() {
-        var transport = HttpClientStreamableHttpTransport.builder("http://127.0.0.1:" + port)
+    /**
+     * The SDK's Streamable HTTP transport to the gateway, sending a fresh test token on every request
+     * (POST, GET and DELETE) through the SDK's own request customizer, as a real agent would.
+     */
+    private HttpClientStreamableHttpTransport gatewayTransport() {
+        return HttpClientStreamableHttpTransport.builder("http://127.0.0.1:" + port)
                 .endpoint("/mcp")
                 .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
+                .httpRequestCustomizer((request, method, uri, body, context) ->
+                        request.header("Authorization", "Bearer " + TestIdentity.token("test", "alice", "test-agent")))
                 .build();
+    }
+
+    @BeforeEach void connect() {
+        var transport = gatewayTransport();
         client = McpClient.sync(transport)
                 .clientInfo(Implementation.builder("e2e-sdk-client", "0").build())
                 .requestTimeout(Duration.ofSeconds(30))
@@ -155,10 +167,7 @@ class EndToEndTest {
      */
     @Test void resourcesListIsDeniedOnTheWire() throws Exception {
         BlockingQueue<JSONRPCMessage> received = new LinkedBlockingQueue<>();
-        var transport = HttpClientStreamableHttpTransport.builder("http://127.0.0.1:" + port)
-                .endpoint("/mcp")
-                .jsonMapper(new JacksonMcpJsonMapper(JsonMapper.builder().build()))
-                .build();
+        var transport = gatewayTransport();
         transport.connect(incoming -> incoming.doOnNext(received::add).then(Mono.empty())).block();
         try {
             var init = InitializeRequest.builder(ProtocolVersions.MCP_2025_11_25,

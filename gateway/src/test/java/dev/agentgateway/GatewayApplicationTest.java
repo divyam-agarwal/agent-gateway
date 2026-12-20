@@ -6,6 +6,7 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.proxy.ToolCatalog;
+import dev.agentgateway.testsupport.TestIdentity;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -14,6 +15,8 @@ import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRe
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(webEnvironment = RANDOM_PORT)
 @AutoConfigureTestRestTemplate
@@ -25,6 +28,11 @@ class GatewayApplicationTest {
   @Autowired ToolCatalog catalog;
   @Autowired ApplicationContext context;
 
+  @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
+    TestIdentity.register(r, "test");
+  }
+
+  /** Health is one of the two unauthenticated paths: no token sent. */
   @Test void healthIsUp() {
     assertThat(http.getForObject("/actuator/health", String.class)).contains("\"status\":\"UP\"");
   }

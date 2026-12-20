@@ -7,6 +7,7 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.testsupport.StubDownstreamTransport;
+import dev.agentgateway.testsupport.TestIdentity;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
@@ -24,6 +25,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.convention.TestBean;
 
 /**
@@ -38,6 +41,10 @@ import org.springframework.test.context.bean.override.convention.TestBean;
 class StreamedCallErrorTest {
     @TestBean DownstreamRegistry registry;
     @Autowired TestRestTemplate http;
+
+    @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
+        TestIdentity.register(r, "test");
+    }
 
     static DownstreamRegistry registry() {
         var transport = new StubDownstreamTransport((method, params) -> {
@@ -59,6 +66,7 @@ class StreamedCallErrorTest {
         h.setContentType(MediaType.APPLICATION_JSON);
         h.set(HttpHeaders.ACCEPT, "application/json, text/event-stream");
         if (session != null) h.set("Mcp-Session-Id", session);
+        h.setBearerAuth(TestIdentity.token("test", "alice", "test-agent"));
         return http.exchange("/mcp", HttpMethod.POST, new HttpEntity<>(body, h), String.class);
     }
 
