@@ -37,6 +37,8 @@ public class AdminAgentsController {
     static final int MAX_DISPLAY_NAME = 200;
     static final int MAX_OWNER_SUB = 255;
 
+    private static final java.util.regex.Pattern CLIENT_ID = java.util.regex.Pattern.compile("[A-Za-z0-9._:-]+");
+
     private static final Logger log = LoggerFactory.getLogger(AdminAgentsController.class);
 
     /** Request body of {@code POST /admin/agents}. */
@@ -51,6 +53,11 @@ public class AdminAgentsController {
     @PostMapping
     ResponseEntity<?> register(@RequestBody RegisterRequest request, CallerAuthentication admin) {
         String problem = validate("clientId", request.clientId(), MAX_CLIENT_ID);
+        // Every registered agent must be addressable by /{clientId}/revoke: no '/', ';', '%', '\\',
+        // whitespace or control characters (the path variable and the firewall would never match them).
+        if (problem == null && !CLIENT_ID.matcher(request.clientId()).matches()) {
+            problem = "clientId may contain only letters, digits, '.', '_', ':' and '-'";
+        }
         if (problem == null) problem = validate("displayName", request.displayName(), MAX_DISPLAY_NAME);
         if (problem == null) problem = validate("ownerSub", request.ownerSub(), MAX_OWNER_SUB);
         if (problem != null) {

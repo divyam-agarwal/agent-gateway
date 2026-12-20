@@ -209,6 +209,14 @@ class AdminAgentsControllerTest {
                 "{\"clientId\":\"c\",\"displayName\":\"d\"}",
                 "{\"clientId\":\"c\",\"displayName\":\"d\",\"ownerSub\":null}",
                 body("x".repeat(256), ok, ok),
+                body("a/b", ok, ok),
+                body("a;b", ok, ok),
+                body("a%2Fb", ok, ok),
+                body("a\\b", ok, ok),
+                body(" lead", ok, ok),
+                body("trail ", ok, ok),
+                body("a\u0001b", ok, ok),
+                body("a\nb", ok, ok),
                 body(ok, "x".repeat(201), ok),
                 body(ok, ok, "x".repeat(256)));
         for (String body : bodies) {
@@ -225,6 +233,14 @@ class AdminAgentsControllerTest {
         // The limits themselves are accepted.
         assertThat(call("POST", "/admin/agents", token, body("x".repeat(255), "d".repeat(200), "o".repeat(255)))
                 .statusCode()).isEqualTo(201);
+    }
+
+    @Test void clientIdWithAllowedPunctuationCanBeRevoked() throws Exception {
+        String token = acmeAdmin();
+        assertThat(register(token, "my.agent_1:v2-x").statusCode()).isEqualTo(201);
+        HttpResponse<String> r = call("POST", "/admin/agents/my.agent_1:v2-x/revoke", token, null);
+        assertThat(r.statusCode()).isEqualTo(200);
+        assertThat(json(r).get("status").asString()).isEqualTo("REVOKED");
     }
 
     private static String body(String clientId, String displayName, String ownerSub) {
