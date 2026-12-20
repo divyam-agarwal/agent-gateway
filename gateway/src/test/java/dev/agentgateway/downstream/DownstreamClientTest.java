@@ -194,6 +194,16 @@ class DownstreamClientTest {
         assertThat(old.sent).containsExactly("initialize"); // never sent initialized
     }
 
+    @Test void downstreamErrorMessagesAreSanitizedBeforeTheyReachExceptionsAndLogs() {
+        var forged = new StubDownstreamTransport((m, p) ->
+                new ErrorResponse(null, -32001, "boom\r\nFORGED log line\u001b[31m " + "x".repeat(5000), null));
+        var client = new DownstreamClient("crm", forged, TIMEOUT);
+        assertThatThrownBy(client::connect).isInstanceOfSatisfying(IOException.class, e -> {
+            assertThat(e.getMessage()).contains("boom").contains("FORGED").doesNotContain("\r", "\n", "\u001b");
+            assertThat(e.getMessage().length()).isLessThan(400);
+        });
+    }
+
     @Test void callBeforeConnectFailsFastWithoutForwarding() {
         var t = new StubDownstreamTransport((m, p) -> null);
         assertUnavailable(new DownstreamClient("crm", t, TIMEOUT).callTool("x", null));
@@ -223,12 +233,18 @@ class DownstreamClientTest {
         int sentBefore = t.sent.size();
         assertUnavailable(client.callTool("x", null));
         assertThatThrownBy(client::listTools).isInstanceOf(IOException.class);
-        assertThat(t.sent.subList(sentBefore, t.sent.size())).doesNotContain("tools/call", "tools/list");
+        assertThat(sentSince(t, sentBefore)).doesNotContain("tools/call", "tools/list");
 
         initGate.complete(null);
         await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);
         assertThat(client.callTool("x", null)).isInstanceOf(Response.class);
         assertThat(t.sent).containsSubsequence("initialize", "notifications/initialized", "initialize", "notifications/initialized");
+    }
+
+    /** A snapshot: a live subList view of the copy-on-write recording is invalidated by concurrent appends. */
+    private static List<String> sentSince(StubDownstreamTransport t, int from) {
+        List<String> snapshot = List.copyOf(t.sent);
+        return snapshot.subList(from, snapshot.size());
     }
 
     @Test void connectionLossClosesTheGateUntilRestartAndReHandshake() throws Exception {
@@ -239,7 +255,7 @@ class DownstreamClientTest {
         int sentBefore = t.sent.size();
         assertUnavailable(client.callTool("x", null));
         Thread.sleep(100);
-        assertThat(t.sent.subList(sentBefore, t.sent.size()))
+        assertThat(sentSince(t, sentBefore))
                 .as("nothing, not even a handshake, goes out before the restart").isEmpty();
         t.fireRestart();
         await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);

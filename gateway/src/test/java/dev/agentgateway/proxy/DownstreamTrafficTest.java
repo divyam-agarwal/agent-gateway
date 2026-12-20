@@ -74,7 +74,7 @@ class DownstreamTrafficTest {
         try {
             record = Files.createTempFile("fake-stdio-received", ".jsonl");
             fake = new StdioDownstreamTransport(FakeStdioServer.command(),
-                    Map.of("FAKE_TOOLS", "echo_tool,emit-list-changed,progress,ask-sampling,log",
+                    Map.of("FAKE_TOOLS", "echo_tool,emit-list-changed,progress,ask-sampling,log,die",
                             "FAKE_RECORD", record.toString()),
                     1_048_576);
             DownstreamClient client = new DownstreamClient("fs", fake, Duration.ofSeconds(10));
@@ -252,6 +252,23 @@ class DownstreamTrafficTest {
         assertThat(streamB.next(Duration.ZERO)).isNull();
         // The catalog was refreshed before the agent was told.
         assertThat(toolNames(b)).contains("fs.added_one");
+    }
+
+    @Test void restartedDownstreamWithDifferentToolsTellsAgentsOnce() throws Exception {
+        String a = initialize();
+        AgentStream stream = openStream(a);
+        call(a, "fs.emit-list-changed", "{\"add\":\"added_two\"}", null);
+        assertThat(stream.next(Duration.ofSeconds(5))).isNotNull();
+        assertThat(stream.next(QUIET)).isNull();
+        assertThat(toolNames(a)).contains("fs.added_two");
+
+        // The child exits; the restarted one has not added the tool, so its list differs.
+        call(a, "fs.die", "{}", null);
+        JsonNode event = stream.next(Duration.ofSeconds(15));
+        assertThat(event).as("list_changed after the re-handshake").isNotNull();
+        assertThat(event.get("method").asString()).isEqualTo("notifications/tools/list_changed");
+        assertThat(stream.next(QUIET)).as("exactly one").isNull();
+        assertThat(toolNames(a)).doesNotContain("fs.added_two").contains("fs.echo_tool");
     }
 
     // ---- progress --------------------------------------------------------------------------------

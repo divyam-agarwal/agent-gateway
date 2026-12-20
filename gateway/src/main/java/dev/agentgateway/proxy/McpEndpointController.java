@@ -295,14 +295,19 @@ public class McpEndpointController {
         }
         ProgressRelay relay = new ProgressRelay();
         Thread.ofVirtual().name("mcp-tool-call").start(() -> {
-            JsonRpcMessage answer;
+            // relay.next() blocks the response thread until finish(): it must run on every path,
+            // Errors included, or the agent's stream hangs.
+            JsonRpcMessage answer = error(r.id(), DOWNSTREAM_UNAVAILABLE, "Downstream unavailable");
             try {
                 answer = toAgent(r, call.client().callTool(call.toolName(), call.arguments(), call.meta(), relay::progress));
             } catch (RuntimeException e) {
                 log.warn("tools/call to downstream {} failed", call.client().serverId(), e);
-                answer = error(r.id(), DOWNSTREAM_UNAVAILABLE, "Downstream unavailable");
+            } catch (Error e) {
+                log.error("tools/call to downstream {} failed", call.client().serverId(), e);
+                throw e;
+            } finally {
+                relay.finish(answer);
             }
-            relay.finish(answer);
         });
         response.setStatus(HttpStatus.OK.value());
         response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);

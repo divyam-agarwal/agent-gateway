@@ -320,7 +320,7 @@ class HttpDownstreamTransportTest {
         assertThat(mcp.callTool("x", null)).isInstanceOf(Response.class);
         t.close();
         await().atMost(SECONDS_5).until(() -> recorded.stream().anyMatch(r -> r.method().equals("DELETE")));
-        List<Recorded> followUps = recorded.subList(1, recorded.size());
+        List<Recorded> followUps = List.copyOf(recorded).subList(1, recorded.size());
         assertThat(followUps).extracting(r -> r.method() + " " + r.headers().getFirst("MCP-Protocol-Version"))
                 .containsExactly("POST 2025-06-18", "POST 2025-06-18", "DELETE 2025-06-18");
     }

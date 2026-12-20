@@ -68,6 +68,8 @@ public class AgentEventStreams implements AutoCloseable {
         this.catalog = catalog;
         this.listChangedWindow = listChangedWindow;
         sessions.onEnded(this::complete);
+        // A (re-)handshake may mean a restarted server with different tools: tell the agents.
+        registry.onServerInitialized(this::toolsChanged);
         registry.onServerNotification((serverId, n) -> {
             if (LIST_CHANGED.equals(n.method())) {
                 toolsChanged(serverId);

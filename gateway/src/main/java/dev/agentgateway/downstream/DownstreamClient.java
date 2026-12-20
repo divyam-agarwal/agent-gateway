@@ -460,9 +460,16 @@ public class DownstreamClient {
     private JsonNode resultOf(JsonRpcMessage answer, String method) throws IOException {
         if (answer instanceof Response r && r.result() != null && r.result().isObject()) return r.result();
         if (answer instanceof ErrorResponse e) {
-            throw new IOException("downstream " + serverId + " " + method + " failed: " + e.code() + " " + e.message());
+            throw new IOException("downstream " + serverId + " " + method + " failed: " + e.code() + " " + sanitize(e.message()));
         }
         throw new IOException("downstream " + serverId + " sent a malformed " + method + " result");
+    }
+
+    /** Downstream-controlled text ends up in exceptions that are logged: no control characters, capped. */
+    private static String sanitize(String s) {
+        if (s == null) return "";
+        String t = s.length() > 200 ? s.substring(0, 200) + "..." : s;
+        return t.replaceAll("\\p{Cntrl}", "?");
     }
 
     private static ErrorResponse unavailable() {

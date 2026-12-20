@@ -45,7 +45,7 @@ anything not listed is refused.
 |---|---|
 | Any request (`sampling/createMessage`, `elicitation/create`, `roots/list`, `ping`, anything) | Refused to the downstream with `-32601` "Not permitted by gateway" under the server's own id; logged at INFO with the (escaped, length-capped) method. Never reaches an agent. The gateway's `initialize` declares no client capabilities, so a compliant server sends none of these. |
 | `notifications/progress` | Relayed only for an in-flight `tools/call` whose agent asked for progress (string or integer `_meta.progressToken`, and `Accept` includes `text/event-stream`). The downstream is given a fresh gateway-generated token (`gw-<uuid>`); progress carrying it is relayed with the agent's own token and only `progress` (must be a number), `total` (number) and `message` (string ≤ 1024 chars) — other fields are dropped. Unknown tokens, progress after the call returned, and progress beyond 1000 events per call are dropped. |
-| `notifications/tools/list_changed` | Coalesced across all downstreams within 250 ms; the gateway re-lists the changed servers' tools, then sends one `notifications/tools/list_changed` to every agent's `GET /mcp` stream. |
+| `notifications/tools/list_changed` | Coalesced across all downstreams within 250 ms; the gateway re-lists the changed servers' tools, then sends one `notifications/tools/list_changed` to every agent's `GET /mcp` stream. The gateway also does this after every successful re-handshake of a downstream (a restarted server may have different tools). **Received only from stdio downstreams, and from Streamable HTTP downstreams only when interleaved on a `POST` SSE response**: see Known limitations. |
 | `notifications/message` (logging) | Dropped; logged at DEBUG without its content. |
 | Any other notification (`resources/list_changed`, `cancelled`, unknown) | Dropped; logged at DEBUG. |
 | Responses | Matched to the gateway's own pending request by wire id (transport); unmatched ones are dropped. |
@@ -89,6 +89,19 @@ anything not listed is refused.
   Progress volume and memory per call are bounded.
 - Agent-chosen ids and progress tokens never reach a downstream; downstream tokens never reach agents.
 - Log lines contain no downstream-controlled control characters and no logging-notification payloads.
+
+## Known limitations (M1)
+
+- **HTTP `list_changed` is not relayed from a listening stream.** Streamable HTTP servers send
+  request-independent notifications on a `GET` listening stream, which the gateway does not open in
+  M1. `list_changed` relay is therefore stdio-only, plus any notification a server interleaves on the
+  SSE response of a `POST`. A change to an HTTP server's tools reaches agents only through the next
+  re-handshake of that server; it is not pushed when it happens.
+- **One downstream session per server, shared by all agents** (`DownstreamRegistry`). This deviates
+  from spec §5.3.4, which maps each agent session to its own downstream sessions and tears them down
+  on `DELETE`. With a single trust domain and no authentication (M1) this is harmless; once M2 adds
+  tenants and users it becomes a cross-principal channel (server-side session state is visible to
+  every caller). It will be designed in M2 together with per-tenant stdio processes.
 
 ## Opting in later
 

@@ -341,7 +341,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
             case Response r -> completePending(child, r.id(), r);
             case ErrorResponse e -> {
                 if (e.id() == null) {
-                    log.warn("dropping id-less error from downstream {}: {} {}", command.getFirst(), e.code(), e.message());
+                    log.warn("dropping id-less error from downstream {}: {} {}", command.getFirst(), e.code(), sanitize(e.message()));
                 } else {
                     completePending(child, e.id(), e);
                 }
@@ -418,7 +418,9 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
 
     /** Child output is untrusted: strip control characters so it cannot forge log lines. */
     private static String sanitize(String s) {
-        return s.replaceAll("\\p{Cntrl}", "?");
+        if (s == null) return "";
+        String t = s.length() > 200 ? s.substring(0, 200) + "..." : s;
+        return t.replaceAll("\\p{Cntrl}", "?");
     }
 
     // ---- writing -------------------------------------------------------------------------------
