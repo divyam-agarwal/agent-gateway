@@ -11,7 +11,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -35,6 +37,7 @@ public class DownstreamRegistry implements AutoCloseable {
 
     private final Map<String, DownstreamClient> clients;
     private final List<DownstreamTransport> owned;
+    private final List<Consumer<String>> initializedListeners = new CopyOnWriteArrayList<>();
 
     @Autowired
     public DownstreamRegistry(Environment environment) {
@@ -64,6 +67,7 @@ public class DownstreamRegistry implements AutoCloseable {
         }
         this.clients = index(built);
         this.owned = List.copyOf(transports);
+        forwardInitialized();
         connectAll(built);
     }
 
@@ -71,6 +75,21 @@ public class DownstreamRegistry implements AutoCloseable {
     public DownstreamRegistry(List<DownstreamClient> clients) {
         this.clients = index(clients);
         this.owned = List.of();
+        forwardInitialized();
+    }
+
+    /**
+     * Runs with a server's id after each successful (re-)handshake of that server, on the handshake's
+     * thread; the tool catalog uses it to re-list the server's tools.
+     */
+    public void onServerInitialized(Consumer<String> listener) {
+        initializedListeners.add(listener);
+    }
+
+    private void forwardInitialized() {
+        for (DownstreamClient c : clients.values()) {
+            c.onInitialized(() -> initializedListeners.forEach(l -> l.accept(c.serverId())));
+        }
     }
 
     /** Every configured server, available or not, in configuration order. */

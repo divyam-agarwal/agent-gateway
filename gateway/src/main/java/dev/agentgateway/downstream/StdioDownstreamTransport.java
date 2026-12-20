@@ -96,6 +96,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
     private final ConcurrentHashMap<Long, Pending> pending = new ConcurrentHashMap<>();
     private final List<Consumer<JsonRpcMessage>> serverListeners = new CopyOnWriteArrayList<>();
     private final List<Runnable> restartListeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> lostListeners = new CopyOnWriteArrayList<>();
 
     private final ReentrantLock lifecycle = new ReentrantLock();
     /** The live child, or null while down or restarting. Written under {@link #lifecycle}. */
@@ -182,6 +183,11 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
     }
 
     @Override
+    public void onConnectionLost(Runnable listener) {
+        lostListeners.add(listener);
+    }
+
+    @Override
     public void close() {
         Child child;
         lifecycle.lock();
@@ -232,6 +238,9 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
 
     private void handleExit(Child child) {
         if (!child.markDead()) return;
+        // Before sweeping and before respawning: callers must stop sending before a fresh,
+        // uninitialised child can exist. close() marks the child dead first, so it never gets here.
+        if (!closed) runAll(lostListeners, "connection-lost");
         child.destroy(false);
         pending.values().forEach(p -> {
             if (p.child() == child) finish(p, unavailable());
@@ -283,14 +292,18 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
                 scheduleRestart(retryIn);
                 return;
             }
-            for (Runnable listener : restartListeners) {
-                try {
-                    listener.run();
-                } catch (RuntimeException e) {
-                    log.warn("restart listener failed", e);
-                }
-            }
+            runAll(restartListeners, "restart");
         });
+    }
+
+    private static void runAll(List<Runnable> listeners, String kind) {
+        for (Runnable listener : listeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException e) {
+                log.warn("{} listener failed", kind, e);
+            }
+        }
     }
 
     // ---- reading -------------------------------------------------------------------------------

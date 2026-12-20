@@ -103,6 +103,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     private final ConcurrentHashMap<Long, Call> pending = new ConcurrentHashMap<>();
     private final List<Consumer<JsonRpcMessage>> serverListeners = new CopyOnWriteArrayList<>();
     private final List<Runnable> restartListeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> lostListeners = new CopyOnWriteArrayList<>();
     private final ExecutorService exchanges =
             Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("http-downstream-", 0).factory());
     private final AtomicReference<String> sessionId = new AtomicReference<>();
@@ -197,6 +198,12 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
         restartListeners.add(listener);
     }
 
+    /** Runs on session loss (HTTP 404), before the restart listeners and before the failing call completes. */
+    @Override
+    public void onConnectionLost(Runnable listener) {
+        lostListeners.add(listener);
+    }
+
     @Override
     public void close() {
         synchronized (lifecycle) {
@@ -251,7 +258,10 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
             boolean lost = sessionId.compareAndSet(sentSession, null);
             log.warn("downstream {} no longer knows our session (HTTP 404); session cleared", endpoint);
             // Restart listeners first, so whoever sees this call fail already sees the restart signal.
-            if (lost) fireRestart();
+            if (lost) {
+                fire(lostListeners, "connection-lost");
+                fire(restartListeners, "restart");
+            }
             finish(call, unavailable());
             return;
         }
@@ -367,13 +377,13 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
         }
     }
 
-    private void fireRestart() {
+    private void fire(List<Runnable> listeners, String kind) {
         if (closed) return;
-        for (Runnable listener : restartListeners) {
+        for (Runnable listener : listeners) {
             try {
                 listener.run();
             } catch (RuntimeException e) {
-                log.warn("restart listener failed", e);
+                log.warn("{} listener failed", kind, e);
             }
         }
     }

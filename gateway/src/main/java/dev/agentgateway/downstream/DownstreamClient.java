@@ -13,7 +13,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.databind.JsonNode;
@@ -25,12 +27,16 @@ import tools.jackson.databind.node.ObjectNode;
  *
  * <p>Security properties:
  * <ul>
- *   <li>Nothing but the handshake is forwarded unless the session is initialised. When the transport
- *       signals a restart (respawned child, dropped HTTP session) the session is closed at once and
- *       calls fail fast with {@code -32001} until a fresh {@code initialize} /
- *       {@code notifications/initialized} handshake has completed: a respawned server is
+ *   <li>Nothing but the handshake is forwarded unless the session is initialised. The transport's
+ *       connection-lost signal closes the session before a replacement can exist; calls then fail
+ *       fast with {@code -32001} until the restart signal has arrived and a fresh {@code initialize}
+ *       / {@code notifications/initialized} handshake has completed: a respawned server is
  *       uninitialised, and talking to it before {@code initialize} is a protocol violation.
- *   <li>A handshake started for an earlier restart cannot reopen the session after a later one.
+ *   <li>The readiness check and the hand-off to the transport happen under a read lock that the
+ *       connection-lost signal takes exclusively, so a call admitted before the loss has been handed
+ *       to the old connection before the loss signal returns, and never reaches the successor.
+ *   <li>A handshake started for an earlier connection cannot reopen the session after a later one.
+ *   <li>Only allow-listed protocol versions are accepted.
  *   <li>Downstream answers to {@code tools/call} are returned unchanged (fail closed: never rewritten
  *       into a success). {@code tools/list} pagination is bounded against servers that never stop.
  * </ul>
@@ -42,6 +48,8 @@ public class DownstreamClient {
     private static final Logger log = LoggerFactory.getLogger(DownstreamClient.class);
 
     static final String PROTOCOL_VERSION = "2025-11-25";
+    /** Versions a downstream may answer with; anything else is refused (the server stays unavailable). */
+    static final Set<String> ACCEPTED_PROTOCOL_VERSIONS = Set.of("2025-11-25", "2025-06-18");
     static final int MAX_TOOL_PAGES = 100;
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
 
@@ -49,17 +57,25 @@ public class DownstreamClient {
     private final DownstreamTransport transport;
     private final Duration timeout;
 
-    private final ReentrantLock state = new ReentrantLock();
-    /** Incremented by every restart signal; a handshake only counts for the generation it began in. */
-    private long generation; // guarded by state
-    private long handshakeInFlight = -1; // generation of the running handshake, or -1; guarded by state
-    private boolean started; // guarded by state
+    /**
+     * Read: check readiness and hand a call to the transport. Write: every state change. The
+     * connection-lost listener takes the write lock, so it waits for admitted calls to be handed off.
+     */
+    private final ReentrantReadWriteLock gate = new ReentrantReadWriteLock();
+    /** Bumped by every connection-lost and restart signal; a handshake only counts in the generation it began in. */
+    private long generation; // guarded by gate
+    private long handshakeInFlight = -1; // generation of the running handshake, or -1; guarded by gate
+    private boolean started; // guarded by gate
+    /** Lost and not yet replaced: no handshake may start, as it could only reach the dead connection. */
+    private boolean awaitingRestart; // guarded by gate
     private volatile boolean ready;
+    private final List<Runnable> initializedListeners = new CopyOnWriteArrayList<>();
 
     public DownstreamClient(String serverId, DownstreamTransport transport, Duration timeout) {
         this.serverId = serverId;
         this.transport = transport;
         this.timeout = timeout;
+        transport.onConnectionLost(this::onConnectionLost);
         transport.onRestart(this::onRestart);
     }
 
@@ -71,15 +87,23 @@ public class DownstreamClient {
         return timeout;
     }
 
-    /** True while an initialised session is open; false before connect and between restart and re-handshake. */
+    /** True while an initialised session is open; false before connect and from connection loss until re-handshake. */
     public boolean isAvailable() {
         return ready;
+    }
+
+    /**
+     * Runs after every successful handshake (connect, re-handshake, on-demand recovery), on the thread
+     * that completed it, with the client already available. May block (e.g. to re-list tools).
+     */
+    public void onInitialized(Runnable listener) {
+        initializedListeners.add(listener);
     }
 
     /** Starts the transport and performs the MCP handshake. Throws if either fails. */
     public void connect() throws IOException {
         long gen;
-        state.lock();
+        gate.writeLock().lock();
         try {
             if (started) throw new IllegalStateException("already connected");
             transport.start();
@@ -87,7 +111,7 @@ public class DownstreamClient {
             gen = generation;
             handshakeInFlight = gen;
         } finally {
-            state.unlock();
+            gate.writeLock().unlock();
         }
         runHandshake(gen);
     }
@@ -98,16 +122,14 @@ public class DownstreamClient {
         Set<String> seenCursors = new HashSet<>();
         String cursor = null;
         for (int page = 0; page < MAX_TOOL_PAGES; page++) {
-            if (!ready) {
-                triggerHandshake();
-                throw new IOException("downstream " + serverId + " is unavailable");
-            }
             ObjectNode params = null;
             if (cursor != null) {
                 params = JSON.objectNode();
                 params.put("cursor", cursor);
             }
-            JsonNode result = resultOf(send("tools/list", params), "tools/list");
+            CompletableFuture<JsonRpcMessage> answer = sendIfReady("tools/list", params);
+            if (answer == null) throw new IOException("downstream " + serverId + " is unavailable");
+            JsonNode result = resultOf(await(answer), "tools/list");
             JsonNode pageTools = result.get("tools");
             if (pageTools == null || !pageTools.isArray()) {
                 throw new IOException("downstream " + serverId + " sent a tools/list result without a tools array");
@@ -134,26 +156,53 @@ public class DownstreamClient {
      * a gateway {@code ErrorResponse} with a null id ({@code -32001}/{@code -32002}/{@code -32003}).
      */
     public JsonRpcMessage callTool(String toolName, JsonNode arguments) {
-        if (!ready) {
-            triggerHandshake();
-            return unavailable();
-        }
         ObjectNode params = JSON.objectNode();
         params.put("name", toolName);
         if (arguments != null) params.set("arguments", arguments);
-        return send("tools/call", params);
+        CompletableFuture<JsonRpcMessage> answer = sendIfReady("tools/call", params);
+        return answer == null ? unavailable() : await(answer);
+    }
+
+    /**
+     * Hands the request to the transport only if the session is open, atomically with respect to the
+     * connection-lost signal. Returns null (and starts an on-demand handshake) when it is not.
+     * {@code request()} only enqueues, so the read lock is held briefly and never across I/O waits.
+     */
+    private CompletableFuture<JsonRpcMessage> sendIfReady(String method, JsonNode params) {
+        gate.readLock().lock();
+        try {
+            if (ready) return transport.request(method, params, timeout);
+        } finally {
+            gate.readLock().unlock();
+        }
+        triggerHandshake();
+        return null;
     }
 
     // ---- handshake ----------------------------------------------------------------------------
 
-    /** Transport listener: closes the session immediately, then re-handshakes off the transport's thread. */
-    private void onRestart() {
-        state.lock();
+    /** Transport listener: closes the session before any successor connection exists. Never blocks on I/O. */
+    private void onConnectionLost() {
+        gate.writeLock().lock();
         try {
             generation++;
             ready = false;
+            awaitingRestart = true;
         } finally {
-            state.unlock();
+            gate.writeLock().unlock();
+        }
+        log.warn("downstream {} connection lost; calls fail until it is re-initialized", serverId);
+    }
+
+    /** Transport listener: the successor exists; re-handshake off the transport's thread. */
+    private void onRestart() {
+        gate.writeLock().lock();
+        try {
+            generation++;
+            ready = false;
+            awaitingRestart = false;
+        } finally {
+            gate.writeLock().unlock();
         }
         log.warn("downstream {} restarted or lost its session; re-initializing", serverId);
         triggerHandshake();
@@ -162,13 +211,13 @@ public class DownstreamClient {
     /** Starts a background handshake unless one is already running for the current generation. */
     private void triggerHandshake() {
         long gen;
-        state.lock();
+        gate.writeLock().lock();
         try {
-            if (!started || ready || handshakeInFlight == generation) return;
+            if (!started || ready || awaitingRestart || handshakeInFlight == generation) return;
             gen = generation;
             handshakeInFlight = gen;
         } finally {
-            state.unlock();
+            gate.writeLock().unlock();
         }
         Thread.ofVirtual().name("mcp-handshake-" + serverId).start(() -> {
             try {
@@ -186,15 +235,24 @@ public class DownstreamClient {
             ok = true;
         } finally {
             boolean current;
-            state.lock();
+            gate.writeLock().lock();
             try {
                 if (handshakeInFlight == gen) handshakeInFlight = -1;
-                current = generation == gen;
+                current = generation == gen && !awaitingRestart;
                 if (ok && current) ready = true;
             } finally {
-                state.unlock();
+                gate.writeLock().unlock();
             }
-            if (ok && current) log.info("downstream {} initialized", serverId);
+            if (ok && current) {
+                log.info("downstream {} initialized", serverId);
+                for (Runnable listener : initializedListeners) {
+                    try {
+                        listener.run();
+                    } catch (RuntimeException e) {
+                        log.warn("initialized listener for downstream {} failed", serverId, e);
+                    }
+                }
+            }
         }
     }
 
@@ -203,11 +261,10 @@ public class DownstreamClient {
         params.put("protocolVersion", PROTOCOL_VERSION);
         params.putObject("capabilities");
         params.putObject("clientInfo").put("name", "agent-gateway").put("version", "0.1.0");
-        JsonNode result = resultOf(send("initialize", params), "initialize");
+        JsonNode result = resultOf(await(transport.request("initialize", params, timeout)), "initialize");
         JsonNode version = result.get("protocolVersion");
-        if (version == null || !version.isString() || !PROTOCOL_VERSION.equals(version.asString())) {
-            throw new IOException("downstream " + serverId + " does not speak MCP " + PROTOCOL_VERSION
-                    + " (offered " + version + ")");
+        if (version == null || !version.isString() || !ACCEPTED_PROTOCOL_VERSIONS.contains(version.asString())) {
+            throw new IOException("downstream " + serverId + " answered unsupported MCP protocol version " + version);
         }
         transport.notify("notifications/initialized", null);
     }
@@ -215,9 +272,9 @@ public class DownstreamClient {
     // ---- plumbing -----------------------------------------------------------------------------
 
     /** Blocks the caller until the transport answers; transport futures always complete normally. */
-    private JsonRpcMessage send(String method, JsonNode params) {
+    private static JsonRpcMessage await(CompletableFuture<JsonRpcMessage> answer) {
         try {
-            return transport.request(method, params, timeout).get();
+            return answer.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return unavailable();

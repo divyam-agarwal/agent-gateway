@@ -25,6 +25,7 @@ public final class StubDownstreamTransport implements DownstreamTransport {
     public final List<JsonNode> sentParams = new CopyOnWriteArrayList<>();
     private final BiFunction<String, JsonNode, JsonRpcMessage> handler;
     private final List<Runnable> restartListeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> lostListeners = new CopyOnWriteArrayList<>();
 
     public StubDownstreamTransport(BiFunction<String, JsonNode, JsonRpcMessage> handler) {
         this.handler = handler;
@@ -38,6 +39,10 @@ public final class StubDownstreamTransport implements DownstreamTransport {
 
     public static Response result(String json) {
         return new Response(IntNode.valueOf(1), MAPPER.readTree(json));
+    }
+
+    public void fireConnectionLost() {
+        lostListeners.forEach(Runnable::run);
     }
 
     public void fireRestart() {
@@ -62,6 +67,7 @@ public final class StubDownstreamTransport implements DownstreamTransport {
     @Override public void notify(String method, JsonNode params) { sent.add(method); }
     @Override public void onServerMessage(Consumer<JsonRpcMessage> listener) {}
     @Override public void onRestart(Runnable listener) { restartListeners.add(listener); }
+    @Override public void onConnectionLost(Runnable listener) { lostListeners.add(listener); }
     @Override public void respond(JsonRpcMessage response) {}
     @Override public void close() {}
 }

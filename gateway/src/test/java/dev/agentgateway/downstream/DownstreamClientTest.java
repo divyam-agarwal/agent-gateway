@@ -126,6 +126,47 @@ class DownstreamClientTest {
         }
     }
 
+    /**
+     * Many callers race a crash. None of their tools/call may reach the respawned child before it is
+     * initialised: the fake answers such a call with -32600 "not initialized", which must never appear.
+     * Without the connection-lost gate this fails (verified by removing the client's listener).
+     */
+    @Test void noCallReachesRespawnedServerBeforeInitialize() throws Exception {
+        stdio = new StdioDownstreamTransport(FakeStdioServer.command(), Map.of(), ONE_MIB);
+        // Registered before the client's listener: holds the restart signal back for 300 ms after the
+        // respawn, widening the window in which an ungated call could reach the fresh child.
+        stdio.onRestart(() -> {
+            try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        DownstreamClient client = new DownstreamClient("fs", stdio, TIMEOUT);
+        client.connect();
+        var restarted = new CountDownLatch(1);
+        stdio.onRestart(restarted::countDown);
+        var stop = new java.util.concurrent.atomic.AtomicBoolean();
+        var bad = new CopyOnWriteArrayList<JsonRpcMessage>();
+        var successesAfterRestart = new AtomicInteger();
+        List<Thread> callers = new java.util.ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            callers.add(Thread.ofVirtual().start(() -> {
+                while (!stop.get()) {
+                    JsonRpcMessage m = client.callTool("echo", null);
+                    if (m instanceof ErrorResponse e && e.code() != -32001) bad.add(m);
+                    if (m instanceof Response && restarted.getCount() == 0) successesAfterRestart.incrementAndGet();
+                    if (m instanceof ErrorResponse) {
+                        try { Thread.sleep(1); } catch (InterruptedException ex) { return; }
+                    }
+                }
+            }));
+        }
+        Thread.sleep(100);
+        client.callTool("die", null);
+        assertThat(restarted.await(10, TimeUnit.SECONDS)).isTrue();
+        await().atMost(Duration.ofSeconds(10)).until(() -> successesAfterRestart.get() >= 200);
+        stop.set(true);
+        for (Thread t : callers) t.join();
+        assertThat(bad).isEmpty();
+    }
+
     // ---- against a stub transport ---------------------------------------------------------------
 
     @Test void handshakeSendsGatewayClientInfoThenInitialized() throws Exception {
@@ -186,6 +227,45 @@ class DownstreamClientTest {
         await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);
         assertThat(client.callTool("x", null)).isInstanceOf(Response.class);
         assertThat(t.sent).containsSubsequence("initialize", "notifications/initialized", "initialize", "notifications/initialized");
+    }
+
+    @Test void connectionLossClosesTheGateUntilRestartAndReHandshake() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> "tools/call".equals(m) ? result("{\"content\":[]}") : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        t.fireConnectionLost();
+        int sentBefore = t.sent.size();
+        assertUnavailable(client.callTool("x", null));
+        Thread.sleep(100);
+        assertThat(t.sent.subList(sentBefore, t.sent.size()))
+                .as("nothing, not even a handshake, goes out before the restart").isEmpty();
+        t.fireRestart();
+        await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);
+        assertThat(client.callTool("x", null)).isInstanceOf(Response.class);
+    }
+
+    @Test void initializedListenersRunAfterEverySuccessfulHandshake() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        var inits = new AtomicInteger();
+        client.onInitialized(() -> {
+            assertThat(client.isAvailable()).isTrue();
+            inits.incrementAndGet();
+        });
+        client.connect();
+        assertThat(inits.get()).isEqualTo(1);
+        t.fireRestart();
+        await().atMost(Duration.ofSeconds(5)).until(() -> inits.get() == 2);
+    }
+
+    @Test void acceptsAllowListedProtocolVersions() throws Exception {
+        for (String version : new String[] {"2025-11-25", "2025-06-18"}) {
+            var t = new StubDownstreamTransport((m, p) ->
+                    "initialize".equals(m) ? result("{\"protocolVersion\":\"" + version + "\"}") : null);
+            var client = new DownstreamClient("crm", t, TIMEOUT);
+            client.connect();
+            assertThat(client.isAvailable()).as(version).isTrue();
+        }
     }
 
     @Test void handshakeSupersededByALaterRestartDoesNotMarkReady() throws Exception {

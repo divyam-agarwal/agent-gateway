@@ -146,6 +146,30 @@ class StdioDownstreamTransportTest {
         assertThat(restarts.get()).isEqualTo(1);
     }
 
+    /** Fired at the moment of death: before in-flight calls fail and before any respawn. */
+    @Test void connectionLostFiresBeforePendingCallsFailAndBeforeRespawn() throws Exception {
+        var restarts = new AtomicInteger();
+        var lost = new AtomicInteger();
+        var pendingAtLoss = new AtomicInteger(-1);
+        var restartsAtLoss = new AtomicInteger(-1);
+        t.onRestart(restarts::incrementAndGet);
+        t.onConnectionLost(() -> {
+            lost.incrementAndGet();
+            pendingAtLoss.set(t.pendingCount());
+            restartsAtLoss.set(restarts.get());
+        });
+        var pending = t.request("slow", obj("ms", 10_000), Duration.ofSeconds(30));
+        t.request("die", null, SECONDS_5);
+        assertThat(errorCode(pending.get(2, SECONDS))).isEqualTo(-32001);
+        assertThat(lost.get()).isEqualTo(1);
+        assertThat(pendingAtLoss.get()).as("pending calls not yet swept").isPositive();
+        assertThat(restartsAtLoss.get()).as("not yet respawned").isZero();
+        awaitEchoWorks();
+        assertThat(restarts.get()).isEqualTo(1);
+        t.close();
+        assertThat(lost.get()).as("close is not a connection loss").isEqualTo(1);
+    }
+
     @Test void requestWhileDownFailsImmediately() throws Exception {
         t.request("die", null, SECONDS_5).get(10, SECONDS);
         // Process is down (restart backoff >= 200 ms): no queueing, an immediate -32001.

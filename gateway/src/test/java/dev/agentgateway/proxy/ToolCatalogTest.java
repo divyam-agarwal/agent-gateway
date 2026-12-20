@@ -1,6 +1,8 @@
 package dev.agentgateway.proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
@@ -117,5 +119,37 @@ class ToolCatalogTest {
         assertThat(names(catalog)).containsExactlyInAnyOrder("fs.b", "crm.refund");
         assertThat(catalog.resolve("fs.a")).isEmpty();
         assertThat(catalog.resolve("fs.b")).contains(new Route("fs", "b"));
+    }
+
+    /** A server down at startup that recovers through the on-demand handshake appears without a manual refresh. */
+    @Test void serverRecoveringAfterStartupAppearsAfterHandshake() throws Exception {
+        var up = new java.util.concurrent.atomic.AtomicBoolean();
+        var t = new StubDownstreamTransport((m, p) -> {
+            if ("initialize".equals(m) && !up.get()) return new ErrorResponse(null, -32001, "down", null);
+            return "tools/list".equals(m) ? StubDownstreamTransport.result("{\"tools\":[{\"name\":\"refund\"}]}") : null;
+        });
+        DownstreamClient crm = new DownstreamClient("crm", t, TIMEOUT);
+        clients.add(crm);
+        assertThatThrownBy(crm::connect).isInstanceOf(java.io.IOException.class);
+        ToolCatalog catalog = catalog();
+        assertThat(names(catalog)).isEmpty();
+
+        up.set(true);
+        crm.callTool("refund", null); // fails fast, but starts a handshake
+        await().atMost(Duration.ofSeconds(5)).until(() -> names(catalog).contains("crm.refund"));
+    }
+
+    /** After a restart the tool list is re-read: tools that changed across the restart are current. */
+    @Test void toolsAreReloadedAfterReHandshake() throws Exception {
+        var fsTools = new AtomicReference<>("[{\"name\":\"a\"}]");
+        var t = new StubDownstreamTransport((m, p) ->
+                "tools/list".equals(m) ? StubDownstreamTransport.result("{\"tools\":" + fsTools.get() + "}") : null);
+        server("fs", t, true);
+        ToolCatalog catalog = catalog();
+        assertThat(names(catalog)).containsExactly("fs.a");
+        fsTools.set("[{\"name\":\"b\"}]");
+        t.fireConnectionLost();
+        t.fireRestart();
+        await().atMost(Duration.ofSeconds(5)).until(() -> names(catalog).equals(List.of("fs.b")));
     }
 }

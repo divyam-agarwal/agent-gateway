@@ -32,6 +32,14 @@ public interface DownstreamTransport extends AutoCloseable {
     /** Runs after the transport has replaced a crashed downstream with a fresh one (not on the first start). */
     void onRestart(Runnable listener);
 
+    /**
+     * Runs synchronously the moment the transport knows the connection is gone (child exited, HTTP
+     * session dropped): before in-flight calls are failed and before any replacement is started, so a
+     * listener can stop new traffic before it could reach an uninitialised successor. Not run on
+     * {@link #close()}. Listeners must not block.
+     */
+    void onConnectionLost(Runnable listener);
+
     /** Replies to a server-initiated request; {@code response} must be a {@code Response} or {@code ErrorResponse}. */
     void respond(JsonRpcMessage response);
 

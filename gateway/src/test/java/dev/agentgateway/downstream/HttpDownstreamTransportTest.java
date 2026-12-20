@@ -226,6 +226,17 @@ class HttpDownstreamTransportTest {
         assertThat(posts().getLast().headers().getFirst("Mcp-Session-Id")).as("lost session id is cleared").isNull();
     }
 
+    @Test void notFoundWithSessionSignalsConnectionLostBeforeRestartAndBeforeTheCallFails() throws Exception {
+        var signals = new CopyOnWriteArrayList<String>();
+        startTransport(stubEndpoint());
+        t.onConnectionLost(() -> signals.add("lost pending=" + t.pendingCount()));
+        t.onRestart(() -> signals.add("restart"));
+        result(t.request("initialize", initializeParams(), SECONDS_5));
+        handler = (ex, body) -> ex.sendResponseHeaders(404, -1);
+        assertThat(errorCode(t.request("tools/list", null, SECONDS_5))).isEqualTo(-32001);
+        assertThat(signals).containsExactly("lost pending=1", "restart");
+    }
+
     @Test void notFoundWithoutSessionIsUnavailableWithoutRestart() throws Exception {
         var restarts = new AtomicInteger();
         handler = (ex, body) -> ex.sendResponseHeaders(404, -1);

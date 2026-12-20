@@ -23,7 +23,8 @@ import tools.jackson.databind.node.ObjectNode;
  * tool named {@code files.read} on {@code fs} is {@code fs.files.read} and nothing else.
  *
  * <p>Reads see an immutable snapshot that refreshes replace atomically, so a reader never sees a
- * half-built catalog. A server that is unavailable or whose tool list fails contributes no tools.
+ * half-built catalog. A server that is unavailable or whose tool list fails contributes no tools; a
+ * server's tools are re-read after each successful (re-)handshake.
  */
 @Component
 public class ToolCatalog {
@@ -40,6 +41,8 @@ public class ToolCatalog {
 
     public ToolCatalog(DownstreamRegistry registry) {
         this.registry = registry;
+        // A server that (re-)initializes may offer different tools, or none were known (down at startup).
+        registry.onServerInitialized(this::refresh);
         refresh();
     }
 
