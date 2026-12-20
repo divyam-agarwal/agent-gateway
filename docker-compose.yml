@@ -1,6 +1,7 @@
 # M1 stack: the gateway in front of the official filesystem MCP server (stdio, inside the gateway
-# container) and the mock CRM (Streamable HTTP). Build the jars first:
-#   ./gradlew :gateway:bootJar :mock-crm:bootJar && docker compose up --build
+# container) and the mock CRM (Streamable HTTP). From a clean clone, one command; the images build
+# their own jars:
+#   docker compose up --build
 #
 # M1 has NO authentication: anyone who can reach port 8080 can call every tool. The port is
 # therefore published on 127.0.0.1 only.
@@ -22,6 +23,8 @@ services:
     build:
       context: .
       dockerfile: gateway/Dockerfile
+    # The JVM is PID 1 and spawns the stdio MCP servers; init reaps orphaned grandchildren.
+    init: true
     environment:
       SPRING_PROFILES_ACTIVE: docker
     depends_on:

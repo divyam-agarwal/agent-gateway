@@ -28,11 +28,11 @@ Target architecture; components arrive milestone by milestone.
 > tool of every downstream server. `docker-compose.yml` therefore publishes it on `127.0.0.1` only;
 > keep it that way and do not expose it on a network until inbound auth lands (M2).
 
-Prerequisites: JDK 21 and Docker (with Compose). Node 22 is only needed to run the stdio
-end-to-end test on the host; the gateway image brings its own.
+Prerequisites: Docker (with Compose). The images build their own jars, so nothing needs to be
+built on the host. (JDK 21 and, for the stdio end-to-end test, Node 22 are only needed to run
+`./gradlew build` on the host.)
 
 ```
-./gradlew :gateway:bootJar :mock-crm:bootJar
 docker compose up --build -d
 ```
 
@@ -66,9 +66,10 @@ other method are refused with `-32601` (ADR-0003).
 
 Stop the stack with `docker compose down`.
 
-If your network intercepts TLS, the image build's npm download needs your proxy's CA bundle: pass
-it as the optional build secret `extra_ca_certs` (for example via a `build.secrets` entry in a
-local compose override file). It is used for that download only and is not stored in the image.
+If your network intercepts TLS, the image builds' npm and Maven downloads need your proxy's CA
+bundle: pass it as the optional build secret `extra_ca_certs` (for example via a `build.secrets`
+entry in a local compose override file). It is used for those downloads only and is not stored in
+an image.
 
 ## Build
 

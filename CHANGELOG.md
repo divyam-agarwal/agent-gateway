@@ -20,7 +20,7 @@
 - Downstream→agent traffic: progress relayed on the originating call's stream under the agent's own
   token, `tools/list_changed` relayed to agents, logging dropped, server-initiated requests
   (sampling, elicitation, roots) refused (ADR-0003).
-- `docker-compose.yml` with the gateway (JRE 21 + Node 22 + `@modelcontextprotocol/server-filesystem@2.5.0`,
+- `docker compose up --build` works from a clean clone: the images build their own jars (no host build step). `docker-compose.yml` with the gateway (JRE 21 + Node 22 + `@modelcontextprotocol/server-filesystem@2.5.0`,
   non-root) and the mock CRM; `demo/workspace` mounted read-only; port published on localhost only.
 - End-to-end test with the official MCP Java SDK client against the real filesystem server and the
   mock CRM behind the gateway.
@@ -31,6 +31,12 @@
   (10 000 sessions, idle sessions expire after 30 minutes) and so deny service to others.
 - `notifications/cancelled` from agents is accepted but not forwarded to downstreams (M5).
 - `resources/*` and `prompts/*` are denied by design; only tools are proxied.
+- `tools/list_changed` is relayed from stdio downstreams only (plus notifications interleaved on a
+  POST SSE response): the gateway does not open the `GET` listening stream that Streamable HTTP
+  servers use for request-independent notifications (ADR-0003).
+- One downstream session per server is shared by all agents, deviating from spec §5.3.4 (per-agent
+  mapping, torn down on `DELETE`). It becomes a cross-principal channel once M2 adds tenants and
+  users, and will be designed in M2 with per-tenant stdio processes (ADR-0003).
 
 ### M0 – Scaffold
 - Gradle 9.9.4 wrapper, Kotlin DSL multi-module build (`gateway`, `mock-crm`), Java 21 toolchain.
