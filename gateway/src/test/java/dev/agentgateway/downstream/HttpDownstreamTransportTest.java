@@ -13,7 +13,7 @@ import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Request;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
-import dev.agentgateway.mockcrm.MockCrmApplication;
+import dev.agentgateway.testsupport.MockCrm;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -32,7 +32,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -164,8 +163,7 @@ class HttpDownstreamTransportTest {
     // ---- against the real SDK server -----------------------------------------------------------
 
     @Test void initializeCapturesSessionAndListsTools() throws Exception {
-        try (ConfigurableApplicationContext crm = new SpringApplicationBuilder(MockCrmApplication.class)
-                .run("--server.port=0")) {
+        try (ConfigurableApplicationContext crm = MockCrm.start("--server.port=0")) {
             String port = crm.getEnvironment().getProperty("local.server.port");
             startTransport(URI.create("http://127.0.0.1:" + port + "/mcp"));
 

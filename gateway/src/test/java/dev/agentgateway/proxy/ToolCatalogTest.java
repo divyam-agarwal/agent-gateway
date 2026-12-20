@@ -6,15 +6,14 @@ import static org.awaitility.Awaitility.await;
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
-import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.proxy.ToolCatalog.Route;
+import dev.agentgateway.testsupport.MockCrm;
 import dev.agentgateway.testsupport.StubDownstreamTransport;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -140,8 +139,7 @@ class ToolCatalogTest {
                 .run(ctx -> {
                     ToolCatalog catalog = ctx.getBean(ToolCatalog.class);
                     assertThat(catalog.namespacedTools()).isEmpty();
-                    try (var crm = new SpringApplicationBuilder(MockCrmApplication.class)
-                            .run("--server.port=" + port, "--logging.level.root=WARN")) {
+                    try (var crm = MockCrm.start("--server.port=" + port, "--logging.level.root=WARN")) {
                         await().atMost(Duration.ofSeconds(20)).until(() -> names(catalog).size() == 3);
                         assertThat(names(catalog)).allMatch(n -> n.startsWith("crm."));
                         assertThat(catalog.resolve(names(catalog).getFirst())).isPresent();

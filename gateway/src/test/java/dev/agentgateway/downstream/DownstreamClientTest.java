@@ -10,8 +10,8 @@ import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Request;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
-import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.testsupport.FakeStdioServer;
+import dev.agentgateway.testsupport.MockCrm;
 import dev.agentgateway.testsupport.StubDownstreamTransport;
 import java.io.IOException;
 import java.net.URI;
@@ -27,7 +27,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -116,8 +115,7 @@ class DownstreamClientTest {
 
     /** The SDK-based mock CRM accepts our handshake (and answers protocol 2025-11-25) over HTTP. */
     @Test void connectsToMockCrmOverHttp() throws Exception {
-        try (ConfigurableApplicationContext crm = new SpringApplicationBuilder(MockCrmApplication.class)
-                .run("--server.port=0", "--logging.level.root=WARN");
+        try (ConfigurableApplicationContext crm = MockCrm.start("--server.port=0", "--logging.level.root=WARN");
              var http = new HttpDownstreamTransport(
                      URI.create("http://127.0.0.1:" + crm.getEnvironment().getProperty("local.server.port") + "/mcp"),
                      HttpClient.newHttpClient(), ONE_MIB)) {

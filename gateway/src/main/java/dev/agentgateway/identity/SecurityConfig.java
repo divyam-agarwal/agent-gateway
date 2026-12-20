@@ -1,5 +1,7 @@
 package dev.agentgateway.identity;
 
+import dev.agentgateway.registry.AgentAuthorizationFilter;
+import dev.agentgateway.registry.AgentRegistry;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,6 +12,7 @@ import org.springframework.security.config.annotation.web.configurers.AbstractHt
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.server.resource.authentication.JwtIssuerAuthenticationManagerResolver;
 import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 
 /**
@@ -39,8 +42,12 @@ import org.springframework.security.web.SecurityFilterChain;
  * application has neither (bearer tokens only, never sent automatically by a browser), so it would
  * only turn some 401s into 403s. Every refusal goes through {@link BearerChallengeEntryPoint}.
  *
- * <p>Extension points: Task 3 adds the agent registry filter after bearer authentication in the API
- * chain; Task 4 adds the {@code /admin/**} role rule there.
+ * <p>In the API chain, {@link AgentAuthorizationFilter} runs right after bearer authentication on
+ * {@code /mcp} (every dispatch, async included): a valid token is not enough, its agent must be
+ * registered and ACTIVE in the token's tenant. There is no default {@link AgentRegistry}: without one
+ * this configuration cannot be built and the application does not start.
+ *
+ * <p>Extension point: Task 4 adds the {@code /admin/**} role rule to the API chain.
  */
 @Configuration
 @EnableConfigurationProperties(IdentityProperties.class)
@@ -65,14 +72,17 @@ public class SecurityConfig {
 
     @Bean
     @Order(2)
-    SecurityFilterChain api(HttpSecurity http, TenantJwtDecoders tenants, BearerChallengeEntryPoint challenge)
-            throws Exception {
+    SecurityFilterChain api(HttpSecurity http, TenantJwtDecoders tenants, BearerChallengeEntryPoint challenge,
+            AgentRegistry agents) throws Exception {
         return http
                 .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs
                         .authenticationManagerResolver(new JwtIssuerAuthenticationManagerResolver(tenants))
                         .bearerTokenResolver(new DefaultBearerTokenResolver())
                         .authenticationEntryPoint(challenge))
+                // Not a bean: a Filter bean would also be registered with the servlet container and
+                // run outside the security chain.
+                .addFilterAfter(new AgentAuthorizationFilter(agents), BearerTokenAuthenticationFilter.class)
                 .exceptionHandling(e -> e.authenticationEntryPoint(challenge))
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .csrf(AbstractHttpConfigurer::disable)

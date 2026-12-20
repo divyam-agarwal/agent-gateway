@@ -63,6 +63,12 @@ public class BearerChallengeEntryPoint implements AuthenticationEntryPoint {
         log.info("401 for {} {}: {}{}", request.getMethod(), sanitize(request.getRequestURI(), null),
                 tokenRejected ? "invalid bearer token: " : "no bearer token: ",
                 sanitize(reason.getMessage(), presentedToken(request)));
+        if (response.isCommitted()) {
+            // E.g. an event stream already under way: writing now would corrupt it, and the status
+            // can no longer change. The request goes no further either way.
+            log.warn("401 for {} not written: response already committed", sanitize(request.getRequestURI(), null));
+            return;
+        }
 
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setHeader(HttpHeaders.WWW_AUTHENTICATE,

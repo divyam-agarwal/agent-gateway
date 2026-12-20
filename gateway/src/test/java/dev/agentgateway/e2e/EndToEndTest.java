@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.springframework.boot.test.context.SpringBootTest.WebEnvironment.RANDOM_PORT;
 
-import dev.agentgateway.mockcrm.MockCrmApplication;
+import dev.agentgateway.registry.AgentRegistry;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
+import dev.agentgateway.testsupport.MockCrm;
 import dev.agentgateway.testsupport.TestIdentity;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -40,13 +42,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.convention.TestBean;
 import reactor.core.publisher.Mono;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -60,9 +63,17 @@ import tools.jackson.databind.json.JsonMapper;
  * version); skipped where they are absent so {@code ./gradlew build} still passes without Node.
  */
 @SpringBootTest(webEnvironment = RANDOM_PORT)
+@ActiveProfiles("test")
 @DirtiesContext
 @Timeout(120)
 class EndToEndTest {
+    /** No database in this test: the agent its tokens name is registered and ACTIVE. */
+    @TestBean AgentRegistry agents;
+
+    static AgentRegistry agents() {
+        return new InMemoryAgentRegistry().active("test", "test-agent");
+    }
+
     static final String FS_PACKAGE = "@modelcontextprotocol/server-filesystem@2.5.0";
     private static final Path NODE_DIR = Path.of("build", "e2e-node").toAbsolutePath();
     private static final Path FS_BIN = NODE_DIR.resolve("node_modules/.bin/mcp-server-filesystem");
@@ -86,7 +97,7 @@ class EndToEndTest {
         }
         // toRealPath: the fs server compares requested paths against its resolved allowed directory.
         workspace = Path.of("..", "demo", "workspace").toAbsolutePath().normalize().toRealPath();
-        crm = new SpringApplicationBuilder(MockCrmApplication.class).run("--server.port=0");
+        crm = MockCrm.start("--server.port=0");
     }
 
     @AfterAll static void stopDownstreams() {

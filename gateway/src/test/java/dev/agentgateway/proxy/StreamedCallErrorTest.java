@@ -6,6 +6,8 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
 
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
+import dev.agentgateway.registry.AgentRegistry;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
 import dev.agentgateway.testsupport.StubDownstreamTransport;
 import dev.agentgateway.testsupport.TestIdentity;
 import java.io.IOException;
@@ -39,6 +41,13 @@ import org.springframework.test.context.bean.override.convention.TestBean;
 @DirtiesContext
 @Timeout(30)
 class StreamedCallErrorTest {
+    /** No database in this test: the agent its tokens name is registered and ACTIVE. */
+    @TestBean AgentRegistry agents;
+
+    static AgentRegistry agents() {
+        return new InMemoryAgentRegistry().active("test", "test-agent");
+    }
+
     @TestBean DownstreamRegistry registry;
     @Autowired TestRestTemplate http;
 

@@ -1,3 +1,12 @@
 # Tests never spawn npx or need the mock CRM: no downstreams unless a test configures its own.
 gateway:
   downstreams: []
+
+# No database in the default test suite: each Spring test supplies an InMemoryAgentRegistry instead.
+# (Boot 4 class names, from the spring-boot-jdbc and spring-boot-flyway 4.2.1 jars' AutoConfiguration.imports.)
+# Postgres-backed tests use the pgtest profile, which keeps both on.
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration

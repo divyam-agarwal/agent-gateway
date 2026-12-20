@@ -1,0 +1,4 @@
+# Postgres-backed tests (TestPostgres): DataSource and Flyway auto-configuration stay on, so the real
+# migration and the real JdbcAgentRegistry are exercised. spring.datasource.* comes from the container.
+gateway:
+  downstreams: []

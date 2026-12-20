@@ -9,7 +9,9 @@ import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.downstream.HttpDownstreamTransport;
 import dev.agentgateway.downstream.StdioDownstreamTransport;
+import dev.agentgateway.registry.AgentRegistry;
 import dev.agentgateway.testsupport.FakeStdioServer;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
 import dev.agentgateway.testsupport.TestIdentity;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -32,10 +34,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -57,6 +63,13 @@ import tools.jackson.databind.json.JsonMapper;
 @ExtendWith(OutputCaptureExtension.class)
 @Timeout(60)
 class SecurityChainTest {
+    /** No database in this test: the agent its tokens name is registered and ACTIVE. */
+    @TestBean AgentRegistry agents;
+
+    static AgentRegistry agents() {
+        return new InMemoryAgentRegistry().active("acme", "coding-agent").active("globex", "globex-agent");
+    }
+
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final String METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
     private static final String INITIALIZE = """
@@ -71,6 +84,7 @@ class SecurityChainTest {
 
     @TestBean DownstreamRegistry registry;
     @LocalServerPort int port;
+    @Autowired BearerChallengeEntryPoint challenge;
 
     private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
 
@@ -356,5 +370,21 @@ class SecurityChainTest {
         assertThat(output.getAll()).doesNotContain(valid).doesNotContain(wrongAudience);
         // Nor any of the token's three parts (e.g. the signature alone).
         for (String part : wrongAudience.split("\\.")) assertThat(output.getAll()).doesNotContain(part);
+    }
+
+    /** Never write a 401 into a response that is already committed (e.g. an open event stream). */
+    @Test void challengeOnACommittedResponseWritesNothing(CapturedOutput output) throws Exception {
+        MockHttpServletResponse committed = new MockHttpServletResponse();
+        committed.setContentType("text/event-stream");
+        committed.getWriter().write("event: message\n");
+        committed.setCommitted(true);
+
+        challenge.commence(new MockHttpServletRequest("GET", "/mcp"), committed,
+                new InsufficientAuthenticationException("no token"));
+
+        assertThat(committed.getStatus()).isEqualTo(200);
+        assertThat(committed.getHeader("WWW-Authenticate")).isNull();
+        assertThat(committed.getContentAsString()).isEqualTo("event: message\n");
+        assertThat(output.getAll()).contains("not written: response already committed");
     }
 }

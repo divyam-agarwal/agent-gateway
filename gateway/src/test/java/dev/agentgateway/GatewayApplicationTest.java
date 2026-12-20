@@ -6,6 +6,8 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.proxy.ToolCatalog;
+import dev.agentgateway.registry.AgentRegistry;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
 import dev.agentgateway.testsupport.TestIdentity;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,11 +19,19 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.convention.TestBean;
 
 @SpringBootTest(webEnvironment = RANDOM_PORT)
 @AutoConfigureTestRestTemplate
 @ActiveProfiles("test")
 class GatewayApplicationTest {
+  /** No database in this test: the agent its tokens name is registered and ACTIVE. */
+  @TestBean AgentRegistry agents;
+
+  static AgentRegistry agents() {
+    return new InMemoryAgentRegistry().active("test", "test-agent");
+  }
+
   @Autowired TestRestTemplate http;
   @Value("${spring.threads.virtual.enabled}") boolean virtualThreads;
   @Autowired DownstreamRegistry registry;

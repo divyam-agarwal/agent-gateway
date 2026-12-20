@@ -7,7 +7,9 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.downstream.StdioDownstreamTransport;
+import dev.agentgateway.registry.AgentRegistry;
 import dev.agentgateway.testsupport.FakeStdioServer;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
 import dev.agentgateway.testsupport.TestIdentity;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -58,6 +60,13 @@ import tools.jackson.databind.json.JsonMapper;
 @DirtiesContext
 @Timeout(60)
 class DownstreamTrafficTest {
+    /** No database in this test: the agent its tokens name is registered and ACTIVE. */
+    @TestBean AgentRegistry agents;
+
+    static AgentRegistry agents() {
+        return new InMemoryAgentRegistry().active("test", "test-agent");
+    }
+
     private static final String SESSION = "Mcp-Session-Id";
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final Duration QUIET = Duration.ofMillis(750);

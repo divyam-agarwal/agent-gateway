@@ -3,6 +3,8 @@ package dev.agentgateway.identity;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.agentgateway.downstream.DownstreamRegistry;
+import dev.agentgateway.registry.AgentRegistry;
+import dev.agentgateway.testsupport.InMemoryAgentRegistry;
 import dev.agentgateway.testsupport.TestIdentity;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -11,11 +13,19 @@ import org.springframework.security.oauth2.server.resource.authentication.Bearer
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.convention.TestBean;
 
 /** {@code gateway.resource-id}/{@code gateway.tenants} bind next to {@code gateway.downstreams}. */
 @SpringBootTest
 @ActiveProfiles("test")
 class IdentityPropertiesBindingTest {
+    /** The registry is not under test here; the application needs one to start. */
+    @TestBean AgentRegistry agents;
+
+    static AgentRegistry agents() {
+        return new InMemoryAgentRegistry();
+    }
+
     @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
         TestIdentity.register(r, "acme", "globex");
     }
