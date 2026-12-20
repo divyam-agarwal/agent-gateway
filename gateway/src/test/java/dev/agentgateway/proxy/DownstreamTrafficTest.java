@@ -64,10 +64,11 @@ class DownstreamTrafficTest {
 
     @TestBean DownstreamRegistry registry;
     @Autowired TestRestTemplate http;
+    @Autowired AgentEventStreams streams;
     @LocalServerPort int port;
 
     private final HttpClient sseClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-    private final List<AgentStream> openStreams = new ArrayList<>();
+    private final List<AgentStream> openStreams = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     static DownstreamRegistry registry() {
         try {
@@ -376,12 +377,62 @@ class DownstreamTrafficTest {
         bodyOf(unknown);
     }
 
-    @Test void secondGetForSameSessionIs409() throws Exception {
+    /** Reconnect = replace: the new stream gets the next broadcast, the old one is ended. */
+    @Test void secondGetReplacesTheFirstStream() throws Exception {
         String session = initialize();
-        openStream(session);
-        HttpResponse<Stream<String>> second = get(session, "text/event-stream");
-        assertThat(second.statusCode()).isEqualTo(409);
-        assertThat(json(bodyOf(second)).get("error").get("code").asInt()).isEqualTo(-32600);
+        AgentStream first = openStream(session);
+        AgentStream second = openStream(session);
+        awaitEnded(first);
+        call(session, "fs.emit-list-changed", "{\"add\":\"after_replace\"}", null);
+        JsonNode event = second.next(Duration.ofSeconds(5));
+        assertThat(event).isNotNull();
+        assertThat(event.get("method").asString()).isEqualTo("notifications/tools/list_changed");
+        assertThat(first.events).isEmpty();
+    }
+
+    /** A client that vanished without the gateway writing to it does not block the next GET. */
+    @Test void getAfterClientVanishedSucceedsImmediately() throws Exception {
+        String session = initialize();
+        openStream(session).close(); // no server write happens before the reconnect
+        AgentStream again = openStream(session);
+        call(session, "fs.emit-list-changed", "{\"add\":\"after_vanish\"}", null);
+        assertThat(again.next(Duration.ofSeconds(5))).isNotNull();
+    }
+
+    @Test void concurrentGetsLeaveExactlyOneLiveStream() throws Exception {
+        String session = initialize();
+        List<AgentStream> opened = new java.util.concurrent.CopyOnWriteArrayList<>();
+        var start = new java.util.concurrent.CountDownLatch(1);
+        List<Thread> threads = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                try {
+                    start.await();
+                    opened.add(openStream(session));
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }));
+        }
+        start.countDown();
+        for (Thread t : threads) t.join();
+        assertThat(opened).hasSize(20);
+        // Other tests' sessions may still hold streams, so count this session's live ones below.
+        assertThat(streams.hasStream(session)).isTrue();
+
+        call(session, "fs.emit-list-changed", "{\"add\":\"after_race\"}", null);
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline && opened.stream().filter(s -> !s.ended).count() > 1) Thread.sleep(20);
+        List<AgentStream> live = opened.stream().filter(s -> !s.ended).toList();
+        assertThat(live).hasSize(1);
+        assertThat(live.getFirst().next(Duration.ofSeconds(5))).isNotNull();
+        assertThat(opened.stream().filter(s -> s != live.getFirst()).allMatch(s -> s.events.isEmpty())).isTrue();
+    }
+
+    private static void awaitEnded(AgentStream stream) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!stream.ended && System.nanoTime() < deadline) Thread.sleep(20);
+        assertThat(stream.ended).isTrue();
     }
 
     @Test void deleteEndsTheSessionsStream() throws Exception {
@@ -390,26 +441,6 @@ class DownstreamTrafficTest {
         ResponseEntity<String> deleted = http.exchange("/mcp", HttpMethod.DELETE,
                 new HttpEntity<>(null, headers(session, "application/json")), String.class);
         assertThat(deleted.getStatusCode().value()).isEqualTo(204);
-        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        while (!stream.ended && System.nanoTime() < deadline) Thread.sleep(20);
-        assertThat(stream.ended).isTrue();
-    }
-
-    /** Once a stream ends, the session may open a new one. */
-    @Test void closedStreamIsUnregistered() throws Exception {
-        String session = initialize();
-        AgentStream stream = openStream(session);
-        stream.close();
-        // The server notices a dead connection only when it writes; each broadcast forces a write.
-        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        boolean reopened = false;
-        while (!reopened && System.nanoTime() < deadline) {
-            call(session, "fs.emit-list-changed", "{\"add\":\"after_close\"}", null);
-            Thread.sleep(400);
-            HttpResponse<Stream<String>> again = get(session, "text/event-stream");
-            reopened = again.statusCode() == 200;
-            if (!reopened) bodyOf(again);
-        }
-        assertThat(reopened).isTrue();
+        awaitEnded(stream);
     }
 }

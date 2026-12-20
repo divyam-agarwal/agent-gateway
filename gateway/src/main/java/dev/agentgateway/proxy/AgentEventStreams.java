@@ -23,7 +23,8 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter.SseEvent
 
 /**
  * The agents' long-lived {@code GET /mcp} event streams, at most one per session (ADR-0003), and the
- * downstream→agent notifications relayed on them.
+ * downstream→agent notifications relayed on them. A new stream for a session replaces the old one
+ * (reconnect = replace), so an agent whose connection died unnoticed can reconnect at once.
  *
  * <p>Nothing here blocks its caller: {@link #send} and {@link #broadcast} only enqueue onto a bounded
  * per-stream outbox ({@value #OUTBOX_CAPACITY} events; overflow is dropped), and each stream has its
@@ -78,12 +79,13 @@ public class AgentEventStreams implements AutoCloseable {
     }
 
     /**
-     * Registers the session's stream; false if the session already has one. The emitter is
+     * Makes {@code emitter} the session's stream, completing any stream it replaces. The swap is one
+     * atomic map update, so concurrent registrations and broadcasts always see exactly one stream for
+     * the session: the last registration wins and every earlier one is completed. The new emitter is
      * unregistered when it completes, errors or times out.
      */
-    public boolean register(String sessionId, SseEmitter emitter) {
+    public void register(String sessionId, SseEmitter emitter) {
         Stream stream = new Stream(sessionId, emitter);
-        if (streams.putIfAbsent(sessionId, stream) != null) return false;
         emitter.onCompletion(() -> unregister(stream));
         emitter.onTimeout(() -> unregister(stream));
         emitter.onError(e -> unregister(stream));
@@ -91,9 +93,12 @@ public class AgentEventStreams implements AutoCloseable {
         // for headers until the first notification or heartbeat.
         stream.offer(SseEmitter.event().comment("open"));
         stream.start();
-        return true;
+        Stream replaced = streams.put(sessionId, stream);
+        if (replaced != null) {
+            log.debug("agent event stream replaced by a newer GET for the same session");
+            replaced.end();
+        }
     }
-
     /** Queues the message for the session's stream, if it has one. Never blocks or throws. */
     public void send(String sessionId, JsonRpcMessage message) {
         Stream stream = streams.get(sessionId);
@@ -116,6 +121,11 @@ public class AgentEventStreams implements AutoCloseable {
     public void close() {
         maintenance.interrupt();
         new ArrayList<>(streams.keySet()).forEach(this::complete);
+    }
+
+    /** Registered streams; for tests. */
+    int streamCount() {
+        return streams.size();
     }
 
     /** Whether the session has a registered stream; for tests. */

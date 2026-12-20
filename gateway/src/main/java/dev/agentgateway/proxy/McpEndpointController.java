@@ -62,8 +62,8 @@ import tools.jackson.databind.node.ObjectNode;
  * <p>Downstream→agent traffic (ADR-0003): a {@code tools/call} carrying a string or integer
  * {@code _meta.progressToken}, from an agent that accepts {@code text/event-stream}, is answered with
  * an event stream: the call's progress (at most {@value #MAX_RELAYED_PROGRESS} events, under the
- * agent's own token), then the response, then the stream closes. {@code GET /mcp} opens the session's
- * one notification stream ({@link AgentEventStreams}).
+ * agent's own token), then the response, then the stream closes. {@code GET /mcp} opens (or replaces)
+ * the session's one notification stream ({@link AgentEventStreams}).
  */
 @RestController
 public class McpEndpointController {
@@ -132,7 +132,8 @@ public class McpEndpointController {
 
     /**
      * The session's notification stream. Requires {@code Accept: text/event-stream} (else 405) and a
-     * live session (400/404 as for POST); a session has at most one stream (else 409). Refusals are
+     * live session (400/404 as for POST). A session has one stream: a new GET replaces the old one, so
+     * an agent can reconnect even before the gateway has noticed its old connection die. Refusals are
      * written directly, as JSON, because a successful answer is an emitter, not a body.
      */
     @GetMapping("/mcp")
@@ -145,9 +146,7 @@ public class McpEndpointController {
             requireSupportedProtocolHeader(request, null);
             McpSession session = requireLiveSession(singleHeader(request, SESSION_HEADER, null), null);
             SseEmitter emitter = new SseEmitter(0L); // no timeout: it lives as long as the session
-            if (!streams.register(session.id(), emitter)) {
-                throw new Rejection(HttpStatus.CONFLICT, null, INVALID_REQUEST, "Session already has an event stream");
-            }
+            streams.register(session.id(), emitter); // replaces (and completes) any earlier stream
             // Ended between the lookup and the registration: its end listener has already run.
             if (sessions.find(session.id()).isEmpty()) streams.complete(session.id());
             return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-cache").body(emitter);

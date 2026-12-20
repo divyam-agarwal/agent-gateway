@@ -55,10 +55,15 @@ anything not listed is refused.
 - `POST /mcp` with a progress-relayed `tools/call` is answered as `text/event-stream`: progress
   events, then the response, then the stream closes. Every other POST is answered as JSON.
 - `GET /mcp` opens the session's notification stream. It needs `Accept: text/event-stream` (else 405)
-  and a live session (400 without, 404 unknown); a session has at most one stream (second GET ⇒ 409,
-  which MCP allows). The stream has no timeout; it ends with its session (DELETE, idle expiry) and is
-  unregistered when the connection completes or fails. A keepalive comment every 30 s detects
-  vanished agents.
+  and a live session (400 without, 404 unknown). A session has exactly one stream, and **reconnect =
+  replace**: a new GET completes the session's existing stream and takes its place, in one atomic
+  swap, so concurrent GETs and broadcasts never leave a session with two live streams, or with none
+  after a successful GET. A dead connection is only detected on a write, which can take minutes for a
+  half-open one, so refusing a second GET would lock a reconnecting agent out of its notifications for
+  that long. The session id is the only credential either way; consequently two clients sharing one
+  session steal each other's stream (the most recent GET wins). The stream has no timeout; it ends
+  with its session (DELETE, idle expiry), when replaced, or when the connection completes or fails. A
+  keepalive comment every 30 s detects vanished agents and frees their resources.
 - Events are `event: message` plus one `data:` line holding the JSON-RPC message as written by the
   strict codec — single-line JSON, so neither agent nor downstream text can add SSE fields or events.
 - Delivery never blocks a transport thread: progress goes into a per-call buffer (256 waiting events;
@@ -73,7 +78,8 @@ anything not listed is refused.
 | Answer server requests with a fabricated result (e.g. empty roots list) | Fail-closed: a refusal is honest and lets a well-written server degrade; a fake answer is a gateway-invented fact. |
 | Forward the agent's progress token downstream | Agent-chosen values would reach the downstream, and the gateway could not tell which call a progress notification belongs to: two agents may pick the same token for the same server. |
 | Relay every `list_changed` as it comes | A downstream could flood agents; and the agent's re-list could race the gateway's own catalog refresh and see stale tools. |
-| Allow several GET streams per session (MCP permits it) | More state per unauthenticated session for no M1 benefit; MCP lets the server refuse. |
+| Allow several GET streams per session (MCP permits it) | More state per unauthenticated session for no M1 benefit. |
+| Refuse a second GET (409) while a stream exists | A reconnect after a network blip would fail until the old connection's death is noticed on a write (minutes for half-open TCP); reference clients give up after a few retries, losing `list_changed` for the session's lifetime. |
 
 ## Security consequences
 

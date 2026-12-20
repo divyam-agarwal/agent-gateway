@@ -53,8 +53,8 @@ class AgentEventStreamsTest {
         String b = sessions.create("2025-11-25").id();
         TestEmitter broken = new TestEmitter(true);
         TestEmitter healthy = new TestEmitter(false);
-        assertThat(streams.register(a, broken)).isTrue();
-        assertThat(streams.register(b, healthy)).isTrue();
+        streams.register(a, broken);
+        streams.register(b, healthy);
 
         streams.broadcast(LIST_CHANGED);
 
@@ -63,21 +63,56 @@ class AgentEventStreamsTest {
                 "event:message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n");
         await().atMost(Duration.ofSeconds(5)).until(() -> !streams.hasStream(a));
         assertThat(broken.completed).isTrue();
-        assertThat(streams.register(a, new TestEmitter(false))).isTrue(); // the session may reconnect
+        TestEmitter reconnected = new TestEmitter(false);
+        streams.register(a, reconnected); // the session may reconnect
+        streams.broadcast(LIST_CHANGED);
+        await().atMost(Duration.ofSeconds(5)).until(() -> reconnected.sent.size() == 1);
     }
 
-    @Test void oneStreamPerSessionAndSendTargetsOnlyThatSession() {
+    @Test void newStreamReplacesTheSessionsOldOneAndSendTargetsOnlyThatSession() {
         String a = sessions.create("2025-11-25").id();
         String b = sessions.create("2025-11-25").id();
+        TestEmitter old = new TestEmitter(false);
         TestEmitter ea = new TestEmitter(false);
         TestEmitter eb = new TestEmitter(false);
-        assertThat(streams.register(a, ea)).isTrue();
-        assertThat(streams.register(a, new TestEmitter(false))).isFalse();
-        assertThat(streams.register(b, eb)).isTrue();
+        streams.register(a, old);
+        streams.register(a, ea);
+        streams.register(b, eb);
+        assertThat(old.completed).isTrue();
+        assertThat(streams.streamCount()).isEqualTo(2);
 
         streams.send(a, LIST_CHANGED);
         await().atMost(Duration.ofSeconds(5)).until(() -> ea.sent.size() == 1);
         assertThat(eb.sent).isEmpty();
+        assertThat(old.sent).isEmpty();
+    }
+
+    /** Concurrent registrations for one session leave exactly one live stream, and it receives events. */
+    @Test void concurrentRegistrationsLeaveExactlyOneLiveStream() throws Exception {
+        String a = sessions.create("2025-11-25").id();
+        List<TestEmitter> emitters = new java.util.ArrayList<>();
+        for (int i = 0; i < 20; i++) emitters.add(new TestEmitter(false));
+        var start = new java.util.concurrent.CountDownLatch(1);
+        List<Thread> threads = new java.util.ArrayList<>();
+        for (TestEmitter e : emitters) {
+            threads.add(Thread.ofVirtual().start(() -> {
+                try {
+                    start.await();
+                } catch (InterruptedException ex) {
+                    return;
+                }
+                streams.register(a, e);
+                streams.broadcast(LIST_CHANGED); // broadcasts racing the swaps must not fail
+            }));
+        }
+        start.countDown();
+        for (Thread t : threads) t.join();
+
+        assertThat(streams.streamCount()).isEqualTo(1);
+        List<TestEmitter> live = emitters.stream().filter(e -> !e.completed).toList();
+        assertThat(live).hasSize(1);
+        streams.broadcast(LIST_CHANGED);
+        await().atMost(Duration.ofSeconds(5)).until(() -> !live.getFirst().sent.isEmpty());
     }
 
     /** Payload text cannot start a new SSE line: the codec escapes line breaks inside JSON strings. */
