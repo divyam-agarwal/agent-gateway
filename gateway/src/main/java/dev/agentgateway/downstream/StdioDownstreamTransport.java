@@ -118,8 +118,8 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         lifecycle.lock();
         try {
             if (started || closed) throw new IllegalStateException("already started or closed");
-            started = true;
             current = spawn();
+            started = true; // only once spawned, so a failed start can be retried
         } finally {
             lifecycle.unlock();
         }

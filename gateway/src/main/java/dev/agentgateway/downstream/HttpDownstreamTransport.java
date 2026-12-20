@@ -73,6 +73,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     private static final String ACCEPT = "application/json, text/event-stream";
     /** MCP: a session id consists only of visible ASCII characters (0x21–0x7E). */
     private static final Pattern VALID_SESSION_ID = Pattern.compile("[\\x21-\\x7E]+");
+    private static final Pattern VALID_PROTOCOL_VERSION = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
     /** Wait for response headers on notifications/responses, which have no caller-supplied timeout. */
     private static final Duration ONE_WAY_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration DELETE_TIMEOUT = Duration.ofSeconds(5);
@@ -107,6 +108,8 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     private final ExecutorService exchanges =
             Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("http-downstream-", 0).factory());
     private final AtomicReference<String> sessionId = new AtomicReference<>();
+    /** Sent as {@code MCP-Protocol-Version}; the version the last handshake negotiated. */
+    private volatile String protocolVersion = PROTOCOL_VERSION;
 
     private final Object lifecycle = new Object();
     private volatile boolean started;
@@ -166,8 +169,12 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
         }
         String body = codec.write(new Request(JsonNodeFactory.instance.numberNode(id), method, params));
         CompletableFuture<Void> sendsBefore = initializedSent;
+        // Pin the call to the session it was admitted on. Read later, on the exchange thread, a call
+        // admitted before a session loss could go out on the successor session before its handshake
+        // finished; pinned, it goes to the old session, which answers 404 (-32001, no new loss signal).
+        String session = "initialize".equals(method) ? null : sessionId.get();
         try {
-            exchanges.execute(() -> exchange(call, body, sendsBefore));
+            exchanges.execute(() -> exchange(call, body, sendsBefore, session));
         } catch (RejectedExecutionException e) {
             finish(call, unavailable());
         }
@@ -193,6 +200,15 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
     }
 
     /** Runs when the downstream has dropped the session (HTTP 404), so the caller can re-initialize. */
+    /** Sends the negotiated version in {@code MCP-Protocol-Version} on every later request. */
+    @Override
+    public void protocolVersionNegotiated(String version) {
+        if (version == null || !VALID_PROTOCOL_VERSION.matcher(version).matches()) {
+            throw new IllegalArgumentException("malformed protocol version");
+        }
+        protocolVersion = version;
+    }
+
     @Override
     public void onRestart(Runnable listener) {
         restartListeners.add(listener);
@@ -223,14 +239,12 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
 
     // ---- request/response exchange -------------------------------------------------------------
 
-    private void exchange(Call call, String body, CompletableFuture<Void> sendsBefore) {
+    private void exchange(Call call, String body, CompletableFuture<Void> sendsBefore, String sentSession) {
         call.worker = Thread.currentThread();
         if (call.future.isDone()) return; // aborted before this thread was registered
         boolean initialize = "initialize".equals(call.method);
-        String sentSession = null;
         try {
             sendsBefore.get();
-            sentSession = initialize ? null : sessionId.get();
             HttpResponse<InputStream> response = client.send(post(body, sentSession, !initialize), BodyHandlers.ofInputStream());
             // Closing an unfinished body cancels it rather than draining it.
             try (InputStream in = response.body()) {
@@ -445,7 +459,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
         HttpRequest request = HttpRequest.newBuilder(endpoint)
                 .timeout(DELETE_TIMEOUT)
                 .header(SESSION_HEADER, session)
-                .header(VERSION_HEADER, PROTOCOL_VERSION)
+                .header(VERSION_HEADER, protocolVersion)
                 .DELETE()
                 .build();
         try {
@@ -465,7 +479,7 @@ public final class HttpDownstreamTransport implements DownstreamTransport {
                 .header("Accept", ACCEPT)
                 .POST(HttpRequest.BodyPublishers.ofString(body, UTF_8));
         if (session != null) b.header(SESSION_HEADER, session);
-        if (withVersion) b.header(VERSION_HEADER, PROTOCOL_VERSION);
+        if (withVersion) b.header(VERSION_HEADER, protocolVersion);
         return b.build();
     }
 

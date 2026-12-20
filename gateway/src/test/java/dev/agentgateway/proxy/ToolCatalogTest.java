@@ -1,12 +1,12 @@
 package dev.agentgateway.proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import dev.agentgateway.downstream.DownstreamClient;
 import dev.agentgateway.downstream.DownstreamRegistry;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
+import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.proxy.ToolCatalog.Route;
 import dev.agentgateway.testsupport.StubDownstreamTransport;
 import java.time.Duration;
@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -121,22 +123,30 @@ class ToolCatalogTest {
         assertThat(catalog.resolve("fs.b")).contains(new Route("fs", "b"));
     }
 
-    /** A server down at startup that recovers through the on-demand handshake appears without a manual refresh. */
-    @Test void serverRecoveringAfterStartupAppearsAfterHandshake() throws Exception {
-        var up = new java.util.concurrent.atomic.AtomicBoolean();
-        var t = new StubDownstreamTransport((m, p) -> {
-            if ("initialize".equals(m) && !up.get()) return new ErrorResponse(null, -32001, "down", null);
-            return "tools/list".equals(m) ? StubDownstreamTransport.result("{\"tools\":[{\"name\":\"refund\"}]}") : null;
-        });
-        DownstreamClient crm = new DownstreamClient("crm", t, TIMEOUT);
-        clients.add(crm);
-        assertThatThrownBy(crm::connect).isInstanceOf(java.io.IOException.class);
-        ToolCatalog catalog = catalog();
-        assertThat(names(catalog)).isEmpty();
-
-        up.set(true);
-        crm.callTool("refund", null); // fails fast, but starts a handshake
-        await().atMost(Duration.ofSeconds(5)).until(() -> names(catalog).contains("crm.refund"));
+    /**
+     * Production wiring: the mock CRM is down when the gateway starts, then comes up. The registry's
+     * background retry reconnects and the catalog lists its tools, with no call or manual refresh.
+     */
+    @Test void serverDownAtStartupAppearsOnceItComesUp() throws Exception {
+        int port;
+        try (var socket = new java.net.ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        new ApplicationContextRunner()
+                .withBean(DownstreamRegistry.class)
+                .withBean(ToolCatalog.class)
+                .withPropertyValues("gateway.downstreams[0].id=crm", "gateway.downstreams[0].transport=HTTP",
+                        "gateway.downstreams[0].url=http://127.0.0.1:" + port + "/mcp", "gateway.downstreams[0].timeout=2s")
+                .run(ctx -> {
+                    ToolCatalog catalog = ctx.getBean(ToolCatalog.class);
+                    assertThat(catalog.namespacedTools()).isEmpty();
+                    try (var crm = new SpringApplicationBuilder(MockCrmApplication.class)
+                            .run("--server.port=" + port, "--logging.level.root=WARN")) {
+                        await().atMost(Duration.ofSeconds(20)).until(() -> names(catalog).size() == 3);
+                        assertThat(names(catalog)).allMatch(n -> n.startsWith("crm."));
+                        assertThat(catalog.resolve(names(catalog).getFirst())).isPresent();
+                    }
+                });
     }
 
     /** After a restart the tool list is re-read: tools that changed across the restart are current. */

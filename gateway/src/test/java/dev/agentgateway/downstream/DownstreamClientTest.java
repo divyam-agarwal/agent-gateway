@@ -258,6 +258,39 @@ class DownstreamClientTest {
         await().atMost(Duration.ofSeconds(5)).until(() -> inits.get() == 2);
     }
 
+    /** Calls to a dead server must not turn into a stream of initialize requests. */
+    @Test void onDemandHandshakesWaitOneSecondAfterAFailure() throws Exception {
+        var inits = new AtomicInteger();
+        var t = new StubDownstreamTransport((m, p) -> {
+            if ("initialize".equals(m)) inits.incrementAndGet();
+            return new ErrorResponse(null, -32001, "down", null);
+        });
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        assertThatThrownBy(client::connect).isInstanceOf(IOException.class);
+        long failedAt = System.nanoTime();
+        for (int i = 0; i < 50; i++) assertUnavailable(client.callTool("x", null));
+        Thread.sleep(300);
+        assertThat(inits.get()).as("no on-demand handshake within 1 s of the failure").isEqualTo(1);
+
+        Thread.sleep(Math.max(0, 1_100 - Duration.ofNanos(System.nanoTime() - failedAt).toMillis()));
+        client.callTool("x", null);
+        await().atMost(Duration.ofSeconds(5)).until(() -> inits.get() == 2);
+        for (int i = 0; i < 50; i++) client.callTool("x", null);
+        Thread.sleep(300);
+        assertThat(inits.get()).isEqualTo(2);
+    }
+
+    @Test void reconnectStartsAndHandshakes() throws Exception {
+        var up = new java.util.concurrent.atomic.AtomicBoolean();
+        var t = new StubDownstreamTransport((m, p) ->
+                "initialize".equals(m) && !up.get() ? new ErrorResponse(null, -32001, "down", null) : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        assertThat(client.reconnect()).isFalse();
+        up.set(true);
+        assertThat(client.reconnect()).isTrue();
+        assertThat(client.isAvailable()).isTrue();
+    }
+
     @Test void acceptsAllowListedProtocolVersions() throws Exception {
         for (String version : new String[] {"2025-11-25", "2025-06-18"}) {
             var t = new StubDownstreamTransport((m, p) ->

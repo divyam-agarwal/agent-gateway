@@ -40,6 +40,9 @@ public interface DownstreamTransport extends AutoCloseable {
      */
     void onConnectionLost(Runnable listener);
 
+    /** Told the protocol version a handshake negotiated, before {@code notifications/initialized} is sent. */
+    default void protocolVersionNegotiated(String version) {}
+
     /** Replies to a server-initiated request; {@code response} must be a {@code Response} or {@code ErrorResponse}. */
     void respond(JsonRpcMessage response);
 

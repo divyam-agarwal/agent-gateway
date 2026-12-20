@@ -3,6 +3,7 @@ package dev.agentgateway.downstream;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -235,6 +236,93 @@ class HttpDownstreamTransportTest {
         handler = (ex, body) -> ex.sendResponseHeaders(404, -1);
         assertThat(errorCode(t.request("tools/list", null, SECONDS_5))).isEqualTo(-32001);
         assertThat(signals).containsExactly("lost pending=1", "restart");
+    }
+
+    /**
+     * A call admitted on session s-1 whose exchange is still waiting when the session is lost and a
+     * new one (s-2) is established must go out on s-1 (404 ⇒ -32001, no second loss signal), never on
+     * s-2, whose handshake the caller did not wait for.
+     */
+    @Test void callIsPinnedToTheSessionItWasAdmittedOn() throws Exception {
+        var inits = new AtomicInteger();
+        var releaseY = new CountDownLatch(1);
+        var releaseInit2 = new CountDownLatch(1);
+        var releaseInitialized = new CountDownLatch(1);
+        var initializedSeen = new AtomicInteger();
+        var callSessions = new CopyOnWriteArrayList<String>();
+        handler = (ex, body) -> {
+            JsonNode msg = MAPPER.readTree(body);
+            String method = msg.path("method").asString("");
+            switch (method) {
+                case "initialize" -> {
+                    int n = inits.incrementAndGet();
+                    if (n == 2) hold(releaseInit2);
+                    ex.getResponseHeaders().add("Mcp-Session-Id", "s-" + n);
+                    sendJson(ex, 200, response(msg.get("id"), MAPPER.readTree("{\"protocolVersion\":\"2025-11-25\"}")));
+                }
+                case "notifications/initialized" -> {
+                    if (initializedSeen.incrementAndGet() == 1) hold(releaseInitialized);
+                    ex.sendResponseHeaders(202, -1);
+                }
+                case "tools/list" -> { // Y: held, then the server has dropped s-1
+                    hold(releaseY);
+                    ex.sendResponseHeaders(404, -1);
+                }
+                default -> { // X
+                    String session = ex.getRequestHeaders().getFirst("Mcp-Session-Id");
+                    callSessions.add(session);
+                    if ("s-2".equals(session)) sendJson(ex, 200, response(msg.get("id"), MAPPER.createObjectNode()));
+                    else ex.sendResponseHeaders(404, -1);
+                }
+            }
+        };
+        var signals = new AtomicInteger();
+        startTransport(stubEndpoint()).onConnectionLost(signals::incrementAndGet);
+        result(t.request("initialize", initializeParams(), SECONDS_5)); // s-1
+        var y = t.request("tools/list", null, SECONDS_5);              // in flight on s-1, held
+        var init2 = t.request("initialize", initializeParams(), SECONDS_5); // held until s-1 is gone
+        t.notify("notifications/initialized", null);                  // held: later requests wait for it
+        var x = t.request("tools/call", null, SECONDS_5);              // admitted on s-1, waiting
+
+        releaseY.countDown();
+        assertThat(errorCode(y)).isEqualTo(-32001);
+        assertThat(signals.get()).isEqualTo(1);
+        releaseInit2.countDown();
+        result(init2);                                                  // s-2 is now the session
+        releaseInitialized.countDown();
+
+        assertThat(errorCode(x)).isEqualTo(-32001);
+        assertThat(callSessions).containsExactly("s-1");
+        assertThat(signals.get()).as("a stale session's 404 is not a new loss").isEqualTo(1);
+    }
+
+    private void hold(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, SECONDS) || release.getCount() == 0) throw new IllegalStateException("not released");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** After negotiating an older allow-listed version, every later message carries that version. */
+    @Test void negotiatedProtocolVersionIsSentOnFollowUps() throws Exception {
+        handler = (ex, body) -> {
+            if ("POST".equals(ex.getRequestMethod()) && body.contains("\"initialize\"")) {
+                ex.getResponseHeaders().add("Mcp-Session-Id", "s-1");
+                sendJson(ex, 200, response(idOf(body), MAPPER.readTree("{\"protocolVersion\":\"2025-06-18\"}")));
+            } else {
+                defaultHandler(ex, body);
+            }
+        };
+        t = new HttpDownstreamTransport(stubEndpoint(), client, ONE_MIB); // the client starts it
+        var mcp = new DownstreamClient("crm", t, SECONDS_5);
+        mcp.connect();
+        assertThat(mcp.callTool("x", null)).isInstanceOf(Response.class);
+        t.close();
+        await().atMost(SECONDS_5).until(() -> recorded.stream().anyMatch(r -> r.method().equals("DELETE")));
+        List<Recorded> followUps = recorded.subList(1, recorded.size());
+        assertThat(followUps).extracting(r -> r.method() + " " + r.headers().getFirst("MCP-Protocol-Version"))
+                .containsExactly("POST 2025-06-18", "POST 2025-06-18", "DELETE 2025-06-18");
     }
 
     @Test void notFoundWithoutSessionIsUnavailableWithoutRestart() throws Exception {

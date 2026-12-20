@@ -2,6 +2,7 @@ package dev.agentgateway.downstream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.awaitility.Awaitility.await;
 
 import dev.agentgateway.downstream.DownstreamProperties.Transport;
 import dev.agentgateway.testsupport.FakeStdioServer;
@@ -98,6 +99,17 @@ class DownstreamRegistryTest {
     }
 
     /** The shipped example must bind; checked without connecting, so no npx or mock CRM is needed. */
+    @Test void closingTheRegistryStopsBackgroundRetries() {
+        var registry = new java.util.concurrent.atomic.AtomicReference<DownstreamRegistry>();
+        runner.withPropertyValues("gateway.downstreams[0].id=crm", "gateway.downstreams[0].transport=HTTP",
+                        "gateway.downstreams[0].url=http://127.0.0.1:1/mcp", "gateway.downstreams[0].timeout=2s")
+                .run(ctx -> {
+                    registry.set(ctx.getBean(DownstreamRegistry.class));
+                    assertThat(registry.get().retrying()).isTrue();
+                });
+        await().atMost(Duration.ofSeconds(5)).until(() -> !registry.get().retrying());
+    }
+
     @Test void shippedApplicationYamlBinds() throws Exception {
         var env = new StandardEnvironment();
         new YamlPropertySourceLoader().load("app", new ClassPathResource("application.yml"))

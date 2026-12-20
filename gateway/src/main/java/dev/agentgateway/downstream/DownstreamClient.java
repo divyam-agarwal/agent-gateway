@@ -51,6 +51,7 @@ public class DownstreamClient {
     /** Versions a downstream may answer with; anything else is refused (the server stays unavailable). */
     static final Set<String> ACCEPTED_PROTOCOL_VERSIONS = Set.of("2025-11-25", "2025-06-18");
     static final int MAX_TOOL_PAGES = 100;
+    static final Duration ON_DEMAND_RETRY_GAP = Duration.ofSeconds(1);
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
 
     private final String serverId;
@@ -69,6 +70,7 @@ public class DownstreamClient {
     /** Lost and not yet replaced: no handshake may start, as it could only reach the dead connection. */
     private boolean awaitingRestart; // guarded by gate
     private volatile boolean ready;
+    private Long lastFailedHandshake; // System.nanoTime() of the last failed handshake, or null; guarded by gate
     private final List<Runnable> initializedListeners = new CopyOnWriteArrayList<>();
 
     public DownstreamClient(String serverId, DownstreamTransport transport, Duration timeout) {
@@ -175,8 +177,41 @@ public class DownstreamClient {
         } finally {
             gate.readLock().unlock();
         }
-        triggerHandshake();
+        triggerHandshake(true);
         return null;
+    }
+
+    /**
+     * One synchronous connection attempt, for the registry's background retry: starts the transport
+     * if it never started, then handshakes. Does nothing while a handshake is running or a restart is
+     * awaited. Returns whether the client is available afterwards.
+     */
+    public boolean reconnect() {
+        long gen;
+        gate.writeLock().lock();
+        try {
+            if (ready) return true;
+            if (awaitingRestart || handshakeInFlight == generation) return false;
+            if (!started) {
+                try {
+                    transport.start();
+                } catch (IOException | RuntimeException e) {
+                    log.debug("downstream {} still cannot start: {}", serverId, e.toString());
+                    return false;
+                }
+                started = true;
+            }
+            gen = generation;
+            handshakeInFlight = gen;
+        } finally {
+            gate.writeLock().unlock();
+        }
+        try {
+            runHandshake(gen);
+        } catch (IOException e) {
+            log.debug("downstream {} still unavailable: {}", serverId, e.getMessage());
+        }
+        return ready;
     }
 
     // ---- handshake ----------------------------------------------------------------------------
@@ -205,15 +240,24 @@ public class DownstreamClient {
             gate.writeLock().unlock();
         }
         log.warn("downstream {} restarted or lost its session; re-initializing", serverId);
-        triggerHandshake();
+        triggerHandshake(false);
     }
 
-    /** Starts a background handshake unless one is already running for the current generation. */
-    private void triggerHandshake() {
+    /**
+     * Starts a background handshake unless one is already running for the current generation. An
+     * on-demand attempt (from a call while unavailable) is also skipped within
+     * {@link #ON_DEMAND_RETRY_GAP} of the last failed handshake, so traffic to a dead server does not
+     * turn into a stream of {@code initialize} requests.
+     */
+    private void triggerHandshake(boolean onDemand) {
         long gen;
         gate.writeLock().lock();
         try {
             if (!started || ready || awaitingRestart || handshakeInFlight == generation) return;
+            if (onDemand && lastFailedHandshake != null
+                    && System.nanoTime() - lastFailedHandshake < ON_DEMAND_RETRY_GAP.toNanos()) {
+                return;
+            }
             gen = generation;
             handshakeInFlight = gen;
         } finally {
@@ -240,6 +284,7 @@ public class DownstreamClient {
                 if (handshakeInFlight == gen) handshakeInFlight = -1;
                 current = generation == gen && !awaitingRestart;
                 if (ok && current) ready = true;
+                lastFailedHandshake = ok ? null : System.nanoTime();
             } finally {
                 gate.writeLock().unlock();
             }
@@ -266,6 +311,7 @@ public class DownstreamClient {
         if (version == null || !version.isString() || !ACCEPTED_PROTOCOL_VERSIONS.contains(version.asString())) {
             throw new IOException("downstream " + serverId + " answered unsupported MCP protocol version " + version);
         }
+        transport.protocolVersionNegotiated(version.asString());
         transport.notify("notifications/initialized", null);
     }
 

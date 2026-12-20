@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -27,17 +28,23 @@ import org.springframework.stereotype.Component;
  *
  * <p>Invalid or duplicate server ids fail startup: ids are the namespace that policy keys on, so an
  * ambiguous one must never be served. A server that cannot be reached at startup is logged and left
- * unavailable (its tools are absent from the catalog); the gateway still starts.
+ * unavailable (its tools are absent from the catalog); the gateway still starts. A background retry
+ * (capped exponential backoff, {@value #RETRY_MIN_SECONDS} s to {@value #RETRY_MAX_SECONDS} s) keeps
+ * trying any unavailable server; on success the catalog re-lists its tools.
  */
 @Component
 public class DownstreamRegistry implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DownstreamRegistry.class);
     static final int MAX_MESSAGE_BYTES = 1_048_576;
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    static final long RETRY_MIN_SECONDS = 1;
+    static final long RETRY_MAX_SECONDS = 30;
 
     private final Map<String, DownstreamClient> clients;
     private final List<DownstreamTransport> owned;
     private final List<Consumer<String>> initializedListeners = new CopyOnWriteArrayList<>();
+    /** One virtual thread per server retrying while it is unavailable; null for the test constructor. */
+    private final ExecutorService retries;
 
     @Autowired
     public DownstreamRegistry(Environment environment) {
@@ -69,12 +76,18 @@ public class DownstreamRegistry implements AutoCloseable {
         this.owned = List.copyOf(transports);
         forwardInitialized();
         connectAll(built);
+        this.retries = Executors.newVirtualThreadPerTaskExecutor();
+        built.forEach(c -> retries.execute(() -> retryWhileUnavailable(c)));
     }
 
-    /** For callers that build and connect clients themselves (tests). The registry does not close them. */
+    /**
+     * For callers that build and connect clients themselves (tests). The registry neither retries
+     * nor closes them.
+     */
     public DownstreamRegistry(List<DownstreamClient> clients) {
         this.clients = index(clients);
         this.owned = List.of();
+        this.retries = null;
         forwardInitialized();
     }
 
@@ -103,7 +116,35 @@ public class DownstreamRegistry implements AutoCloseable {
 
     @Override
     public void close() {
+        if (retries != null) retries.shutdownNow(); // interrupts the retry loops' sleeps
         owned.forEach(DownstreamTransport::close);
+    }
+
+    /** Whether any background retry loop is still running; for tests. */
+    boolean retrying() {
+        return retries != null && !retries.isTerminated();
+    }
+
+    /**
+     * Checks the server every {@value #RETRY_MIN_SECONDS} s while it is available; while it is not,
+     * tries to reconnect with exponential backoff capped at {@value #RETRY_MAX_SECONDS} s. A success
+     * fires the client's initialized listeners, which refresh the tool catalog.
+     */
+    private static void retryWhileUnavailable(DownstreamClient client) {
+        Duration delay = Duration.ofSeconds(RETRY_MIN_SECONDS);
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (client.isAvailable() || client.reconnect()) {
+                delay = Duration.ofSeconds(RETRY_MIN_SECONDS);
+            } else {
+                Duration doubled = delay.multipliedBy(2);
+                delay = doubled.getSeconds() > RETRY_MAX_SECONDS ? Duration.ofSeconds(RETRY_MAX_SECONDS) : doubled;
+            }
+        }
     }
 
     private static void rejectDuplicates(List<DownstreamProperties> config) {
