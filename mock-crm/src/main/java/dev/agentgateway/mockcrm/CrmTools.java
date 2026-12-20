@@ -41,22 +41,34 @@ public class CrmTools {
     }
 
     CallToolResult getDeal(Map<String, Object> args) {
-        return data.deal(string(args, "dealId")).map(this::ok).orElseGet(() -> error("unknown dealId"));
+        String dealId = string(args, "dealId");
+        if (dealId == null) {
+            return error("dealId must be a string");
+        }
+        return data.deal(dealId).map(this::ok).orElseGet(() -> error("unknown dealId"));
     }
 
     CallToolResult updateDeal(Map<String, Object> args) {
+        String dealId = string(args, "dealId");
+        if (dealId == null) {
+            return error("dealId must be a string");
+        }
         String stage = string(args, "stage");
-        if (!CrmData.STAGES.contains(stage)) {
+        if (stage == null || !CrmData.STAGES.contains(stage)) {
             return error("invalid stage; expected one of " + CrmData.STAGES);
         }
-        return data.updateStage(string(args, "dealId"), stage).map(this::ok).orElseGet(() -> error("unknown dealId"));
+        return data.updateStage(dealId, stage).map(this::ok).orElseGet(() -> error("unknown dealId"));
     }
 
     CallToolResult refund(Map<String, Object> args) {
         if (!(args.get("amountUsd") instanceof Number n) || !Double.isFinite(n.doubleValue()) || n.doubleValue() <= 0) {
             return error("amountUsd must be a number greater than 0");
         }
-        return data.refund(string(args, "orderId"), n.doubleValue()).map(r -> ok(refundBody(r)))
+        String orderId = string(args, "orderId");
+        if (orderId == null) {
+            return error("orderId must be a string");
+        }
+        return data.refund(orderId, n.doubleValue()).map(r -> ok(refundBody(r)))
                 .orElseGet(() -> error("unknown orderId"));
     }
 

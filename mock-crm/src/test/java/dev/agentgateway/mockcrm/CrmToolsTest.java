@@ -95,6 +95,17 @@ class CrmToolsTest {
         assertThat(call("refund", Map.of("orderId", "O-1")).isError()).isTrue();
     }
 
+    @Test
+    void missingOrNonStringIdsAndStageAreToolErrors() {
+        assertThat(call("get_deal", Map.of()).isError()).isTrue();
+        assertThat(call("get_deal", Map.of("dealId", 42)).isError()).isTrue();
+        assertThat(call("update_deal", Map.of("stage", "won")).isError()).isTrue();
+        assertThat(call("update_deal", Map.of("dealId", "D-200")).isError()).isTrue();
+        assertThat(call("update_deal", Map.of("dealId", "D-200", "stage", 7)).isError()).isTrue();
+        assertThat(call("refund", Map.of("amountUsd", 10)).isError()).isTrue();
+        assertThat(call("refund", Map.of("orderId", 1, "amountUsd", 10)).isError()).isTrue();
+    }
+
     private McpSchema.CallToolResult call(String tool, Map<String, Object> args) {
         return client.callTool(new McpSchema.CallToolRequest(tool, args));
     }
