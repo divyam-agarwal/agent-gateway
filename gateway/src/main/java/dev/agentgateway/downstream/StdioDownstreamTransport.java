@@ -27,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -70,6 +72,19 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
     private static final int STDERR_LINE_BYTES = 8192;
     /** Messages queued for a child's stdin; past this, requests fail with -32001 rather than block. */
     private static final int WRITE_QUEUE_CAPACITY = 1024;
+
+    /** Request timeouts for all stdio transports; cancelled timers are removed so answered calls hold no memory. */
+    private static final ScheduledThreadPoolExecutor TIMEOUTS = newTimeoutScheduler();
+
+    private static ScheduledThreadPoolExecutor newTimeoutScheduler() {
+        var scheduler = new ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "stdio-timeouts");
+            t.setDaemon(true);
+            return t;
+        });
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
 
     private static final JsonMapper SCAN_MAPPER = JsonMapper.builder().build();
 
@@ -117,22 +132,28 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         }
         long id = ids.next();
         var future = new CompletableFuture<JsonRpcMessage>();
-        var entry = new Pending(future, child);
+        var entry = new Pending(id, future, child);
         pending.put(id, entry);
-        // Whatever completes the call (reply, timeout, crash, caller cancel) unregisters it, so a
-        // late reply finds nothing and is dropped.
-        future.whenComplete((m, e) -> pending.remove(id, entry));
-        future.completeOnTimeout(error(null, DOWNSTREAM_TIMEOUT, "Downstream timed out"), timeout.toNanos(), NANOSECONDS);
+        // Every completing path goes through finish(), which unregisters before completing, so no
+        // observer of a completed future can see it still pending, and a late reply is dropped.
+        ScheduledFuture<?> timer = TIMEOUTS.schedule(
+                () -> finish(entry, error(null, DOWNSTREAM_TIMEOUT, "Downstream timed out")),
+                timeout.toNanos(), NANOSECONDS);
+        // Covers caller cancellation, and frees the timer early once the call is answered.
+        future.whenComplete((m, e) -> {
+            pending.remove(id, entry);
+            timer.cancel(false);
+        });
         // Re-check after registering: either the crash sweep sees this entry or we see the flag.
         if (closed || child.isDead()) {
-            future.complete(unavailable());
+            finish(entry, unavailable());
             return future;
         }
         // Enqueue only: a child that stops reading stdin must not block the caller past its timeout,
         // which already runs from here regardless of write progress.
         if (!child.enqueue(codec.write(new Request(JsonNodeFactory.instance.numberNode(id), method, params)))) {
             log.warn("write queue to downstream {} is full; failing request", command.getFirst());
-            future.complete(unavailable());
+            finish(entry, unavailable());
         }
         return future;
     }
@@ -175,7 +196,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         if (child != null && child.markDead()) {
             child.destroy(true);
         }
-        pending.values().forEach(p -> p.future().complete(unavailable()));
+        pending.values().forEach(p -> finish(p, unavailable()));
     }
 
     /** Number of in-flight requests; for tests. */
@@ -213,7 +234,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         if (!child.markDead()) return;
         child.destroy(false);
         pending.values().forEach(p -> {
-            if (p.child() == child) p.future().complete(unavailable());
+            if (p.child() == child) finish(p, unavailable());
         });
         Duration delay;
         lifecycle.lock();
@@ -321,7 +342,12 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
             log.debug("dropping response with unknown or expired id {} from downstream {}", id, command.getFirst());
             return;
         }
-        p.future().complete(message);
+        finish(p, message);
+    }
+
+    /** Unregisters, then completes: only the path that wins the removal completes the call. */
+    private void finish(Pending p, JsonRpcMessage outcome) {
+        if (pending.remove(p.id(), p)) p.future().complete(outcome);
     }
 
     private void dispatchToListeners(JsonRpcMessage message) {
@@ -357,7 +383,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         Pending p = key == null ? null : pending.get(key);
         log.warn("blocked downstream {} message larger than {} bytes (id {})", command.getFirst(), maxMessageBytes, key);
         if (p != null && p.child() == child) {
-            p.future().complete(error(null, RESULT_TOO_LARGE,
+            finish(p, error(null, RESULT_TOO_LARGE,
                     "Downstream message exceeds " + maxMessageBytes + " bytes"));
         }
     }
@@ -401,7 +427,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
 
     // ---- types ---------------------------------------------------------------------------------
 
-    private record Pending(CompletableFuture<JsonRpcMessage> future, Child child) {}
+    private record Pending(long id, CompletableFuture<JsonRpcMessage> future, Child child) {}
 
     /** One process generation. Pending calls are tied to the generation they were written to. */
     private static final class Child {
