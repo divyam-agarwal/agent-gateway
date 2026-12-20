@@ -62,24 +62,22 @@ public class JdbcAgentRegistry implements AgentRegistry {
 
     @Override
     public Optional<Agent> setStatus(String tenantId, String clientId, AgentStatus status, String adminSub) {
-        // One statement: change the row only if its status differs (idempotent), and return the row
-        // as this statement left it — the updated one, or else the unchanged one (none if absent).
-        return guarded(() -> jdbc.sql("""
-                        with changed as (
-                            update agent set status = :status, updated_at = now(), updated_by = :admin
-                            where tenant_id = :tenant and client_id = :client and status <> :status
-                            returning %s)
-                        select %s from changed
-                        union all
-                        select %s from agent
-                        where tenant_id = :tenant and client_id = :client and not exists (select 1 from changed)
-                        """.formatted(COLUMNS, COLUMNS, COLUMNS))
+        // Change the row only if its status differs (idempotent). When nothing changed — already in
+        // that status, or absent — read the row in a separate statement. Under READ COMMITTED a
+        // concurrent identical call may have committed while this UPDATE waited for its row lock; a
+        // fallback SELECT inside the same statement would still see the snapshot from before that
+        // commit and report the old status, whereas a new statement sees the committed row.
+        Optional<Agent> changed = guarded(() -> jdbc.sql("""
+                        update agent set status = :status, updated_at = now(), updated_by = :admin
+                        where tenant_id = :tenant and client_id = :client and status <> :status
+                        returning %s""".formatted(COLUMNS))
                 .param("status", status.name())
                 .param("admin", adminSub)
                 .param("tenant", tenantId)
                 .param("client", clientId)
                 .query(JdbcAgentRegistry::toAgent)
                 .optional());
+        return changed.isPresent() ? changed : find(tenantId, clientId);
     }
 
     private static <T> T guarded(Supplier<T> operation) {

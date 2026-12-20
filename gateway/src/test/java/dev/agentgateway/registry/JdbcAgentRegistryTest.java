@@ -32,6 +32,7 @@ class JdbcAgentRegistryTest {
 
     @Autowired AgentRegistry registry;
     @Autowired JdbcClient jdbc;
+    @Autowired javax.sql.DataSource dataSource;
 
     @BeforeEach void empty() {
         jdbc.sql("delete from agent").update();
@@ -92,6 +93,37 @@ class JdbcAgentRegistryTest {
         assertThat(reinstated.status()).isEqualTo(AgentStatus.ACTIVE);
         assertThat(reinstated.updatedBy()).isEqualTo("admin2");
         assertThat(registry.find("acme", "coding-agent").orElseThrow()).isEqualTo(reinstated);
+    }
+
+    /**
+     * Deterministic interleaving: a transaction revokes the row but has not committed; a second revoke
+     * blocks on the row lock (we wait until Postgres reports the lock wait); then the first commits.
+     * The second call must report the committed REVOKED state, not the status it saw before waiting.
+     */
+    @Test void concurrentSameStatusSetStatusReturnsTheCommittedState() throws Exception {
+        registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (java.sql.Connection tx = dataSource.getConnection()) {
+            tx.setAutoCommit(false);
+            try (var st = tx.prepareStatement(
+                    "update agent set status = 'REVOKED', updated_at = now(), updated_by = 'first-admin'")) {
+                st.executeUpdate();
+            }
+            var second = executor.submit(
+                    () -> registry.setStatus("acme", "coding-agent", AgentStatus.REVOKED, "second-admin"));
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+            while (jdbc.sql("select count(*) from pg_stat_activity where wait_event_type = 'Lock' "
+                    + "and query like 'update agent%'").query(Long.class).single() == 0) {
+                assertThat(System.nanoTime()).as("second revoke should block on the row lock").isLessThan(deadline);
+                Thread.sleep(20);
+            }
+            tx.commit();
+            Agent result = second.get(20, java.util.concurrent.TimeUnit.SECONDS).orElseThrow();
+            assertThat(result.status()).isEqualTo(AgentStatus.REVOKED);
+            assertThat(result.updatedBy()).isEqualTo("first-admin"); // the second call changed nothing
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test void setStatusOnUnknownIsEmpty() {

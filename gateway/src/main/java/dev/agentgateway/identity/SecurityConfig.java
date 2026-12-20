@@ -30,7 +30,7 @@ import org.springframework.security.web.SecurityFilterChain;
  *       request's Host header. Keeping {@code /.well-known/**} out of the API chain means that filter
  *       never sees a request; {@link ResourceMetadataController} serves the document from
  *       configuration instead.
- *   <li><b>API</b> (everything else: {@code /mcp}, later {@code /admin/**}, unmapped paths, the error
+ *   <li><b>API</b> (everything else: {@code /mcp}, {@code /admin/**} (realm role {@code gateway-admin}), unmapped paths, the error
  *       page): a valid bearer token from one of the configured tenants. Tokens are read from the
  *       {@code Authorization} header only ({@link DefaultBearerTokenResolver} defaults: no query or
  *       form parameter), so they do not end up in access logs, proxies or browser history. The
@@ -46,13 +46,13 @@ import org.springframework.security.web.SecurityFilterChain;
  * {@code /mcp} (every dispatch, async included): a valid token is not enough, its agent must be
  * registered and ACTIVE in the token's tenant. There is no default {@link AgentRegistry}: without one
  * this configuration cannot be built and the application does not start.
- *
- * <p>Extension point: Task 4 adds the {@code /admin/**} role rule to the API chain.
  */
 @Configuration
 @EnableConfigurationProperties(IdentityProperties.class)
 public class SecurityConfig {
     static final String METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
+    /** Keycloak realm role (from {@code realm_access.roles}) that may use {@code /admin/**}. */
+    static final String ADMIN_ROLE = "gateway-admin";
     static final String HEALTH_PATH = "/actuator/health";
 
     @Bean
@@ -75,7 +75,11 @@ public class SecurityConfig {
     SecurityFilterChain api(HttpSecurity http, TenantJwtDecoders tenants, BearerChallengeEntryPoint challenge,
             AgentRegistry agents) throws Exception {
         return http
-                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> auth
+                        // The role carries no tenant; AdminAgentsController scopes every call to the
+                        // caller's own tenant. AgentAuthorizationFilter does not run here (/mcp only).
+                        .requestMatchers("/admin/**").hasRole(ADMIN_ROLE)
+                        .anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs
                         .authenticationManagerResolver(new JwtIssuerAuthenticationManagerResolver(tenants))
                         .bearerTokenResolver(new DefaultBearerTokenResolver())
