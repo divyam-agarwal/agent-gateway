@@ -15,6 +15,12 @@ management:
 # Downstream MCP servers. Ids must match ^[a-z][a-z0-9-]{0,31}$ (no dots: ADR-0004); tools are
 # offered to agents as <id>.<tool>. timeout defaults to 30s.
 gateway:
+  # The identifier agents' access tokens must name in "aud" (RFC 8707). Tokens for anything else are
+  # refused.
+  resource-id: http://localhost:8080/mcp
+  # Trusted Keycloak realms: [{id, issuer, jwks-uri}]. A token's iss must equal one issuer exactly;
+  # keys are fetched only from that tenant's jwks-uri. Empty: no token is accepted.
+  tenants: []
   downstreams:
     - id: fs
       transport: STDIO
