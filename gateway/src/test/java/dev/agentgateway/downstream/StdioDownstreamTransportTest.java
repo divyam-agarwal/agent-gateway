@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -188,6 +189,21 @@ class StdioDownstreamTransportTest {
         JsonNode env = result(t.request("env", null, SECONDS_5));
         assertThat(env.propertyNames()).containsExactlyInAnyOrder("PATH", "FAKE_VAR");
         assertThat(env.get("FAKE_VAR").asString()).isEqualTo("v");
+    }
+
+    @Test @Timeout(15) void childThatStopsReadingStdinNeverBlocksCallers() throws Exception {
+        t.request("stop-reading", null, Duration.ofSeconds(30));
+        // ~2.5 MB of requests: far past the OS pipe buffer, so the stdin writer is stuck.
+        ObjectNode filler = obj("pad", "p".repeat(100_000));
+        for (int i = 0; i < 25; i++) {
+            long start = System.nanoTime();
+            t.request("echo", filler, Duration.ofSeconds(30));
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(200));
+        }
+        long start = System.nanoTime();
+        CompletableFuture<JsonRpcMessage> f = t.request("echo", obj("x", 1), Duration.ofMillis(300));
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).as("request() must not block").isLessThan(Duration.ofMillis(200));
+        assertThat(errorCode(f.get(1, SECONDS))).isEqualTo(-32002);
     }
 
     @Test void closeFailsPendingAndRefusesNewRequests() throws Exception {

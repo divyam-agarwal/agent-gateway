@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -66,6 +68,8 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
     /** Bytes of an oversized line kept to look for its top-level id. */
     private static final int ID_SCAN_PREFIX_BYTES = 4096;
     private static final int STDERR_LINE_BYTES = 8192;
+    /** Messages queued for a child's stdin; past this, requests fail with -32001 rather than block. */
+    private static final int WRITE_QUEUE_CAPACITY = 1024;
 
     private static final JsonMapper SCAN_MAPPER = JsonMapper.builder().build();
 
@@ -124,10 +128,10 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
             future.complete(unavailable());
             return future;
         }
-        try {
-            child.send(codec.write(new Request(JsonNodeFactory.instance.numberNode(id), method, params)));
-        } catch (IOException e) {
-            log.debug("write to downstream {} failed", command.getFirst(), e);
+        // Enqueue only: a child that stops reading stdin must not block the caller past its timeout,
+        // which already runs from here regardless of write progress.
+        if (!child.enqueue(codec.write(new Request(JsonNodeFactory.instance.numberNode(id), method, params)))) {
+            log.warn("write queue to downstream {} is full; failing request", command.getFirst());
             future.complete(unavailable());
         }
         return future;
@@ -190,6 +194,7 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
         childEnv.putAll(env);
         Process process = pb.start();
         Child child = new Child(process);
+        child.writer = Thread.ofVirtual().name("stdio-in-" + process.pid()).start(child::writeLoop);
         child.reader = Thread.ofVirtual().name("stdio-out-" + process.pid()).start(() -> readLoop(child));
         Thread.ofVirtual().name("stdio-err-" + process.pid()).start(() -> drainStderr(child));
         process.onExit().thenRun(() -> Thread.ofVirtual().start(() -> {
@@ -385,10 +390,8 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
             log.warn("downstream {} is down; dropping outbound {}", command.getFirst(), message.getClass().getSimpleName());
             return;
         }
-        try {
-            child.send(codec.write(message));
-        } catch (IOException e) {
-            log.warn("write to downstream {} failed: {}", command.getFirst(), e.toString());
+        if (!child.enqueue(codec.write(message))) {
+            log.warn("write queue to downstream {} is full; dropping outbound {}", command.getFirst(), message.getClass().getSimpleName());
         }
     }
 
@@ -404,10 +407,11 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
     private static final class Child {
         final Process process;
         final OutputStream stdin;
-        final ReentrantLock writeLock = new ReentrantLock();
+        final BlockingQueue<String> outbound = new LinkedBlockingQueue<>(WRITE_QUEUE_CAPACITY);
         final AtomicBoolean dead = new AtomicBoolean();
         final long startedNanos = System.nanoTime();
         volatile Thread reader;
+        volatile Thread writer;
 
         Child(Process process) {
             this.process = process;
@@ -427,27 +431,44 @@ public final class StdioDownstreamTransport implements DownstreamTransport {
             return Duration.ofNanos(System.nanoTime() - startedNanos);
         }
 
-        /** Codec output is compact JSON (newlines inside strings are escaped), so one message is one line. */
-        void send(String json) throws IOException {
-            byte[] bytes = json.getBytes(UTF_8);
-            writeLock.lock();
+        /** Non-blocking; false if the queue is full or the child is dead. */
+        boolean enqueue(String json) {
+            return !isDead() && outbound.offer(json);
+        }
+
+        /**
+         * The only thread that writes stdin, so a child that stops reading blocks just this thread.
+         * Codec output is compact JSON (newlines inside strings are escaped): one message is one line.
+         */
+        void writeLoop() {
             try {
-                stdin.write(bytes);
-                stdin.write('\n');
-                stdin.flush();
-            } finally {
-                writeLock.unlock();
+                while (!isDead()) {
+                    String json = outbound.take();
+                    stdin.write(json.getBytes(UTF_8));
+                    stdin.write('\n');
+                    stdin.flush();
+                }
+            } catch (InterruptedException e) {
+                // child died or transport closed
+            } catch (IOException e) {
+                log.debug("stdin of downstream (pid {}) closed: {}", process.pid(), e.toString());
+            }
+            outbound.clear();
+            try {
+                stdin.close();
+            } catch (IOException ignored) {
+                // already broken by the child exiting
             }
         }
 
         /** SIGTERM the process and its descendants (e.g. what npx spawned), SIGKILL after the grace period. */
         void destroy(boolean waitForExit) {
             List<ProcessHandle> descendants = process.descendants().toList();
-            try {
-                stdin.close();
-            } catch (IOException ignored) {
-                // already closed by the child exiting
-            }
+            outbound.clear();
+            Thread w = writer;
+            if (w != null) w.interrupt();
+            // stdin is closed by the writer thread on its way out: closing it here would wait on the
+            // stream's lock, which a writer stuck on a full pipe holds until the process dies.
             process.destroy();
             descendants.forEach(ProcessHandle::destroy);
             Runnable reap = () -> {

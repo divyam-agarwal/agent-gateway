@@ -23,7 +23,8 @@ import tools.jackson.databind.node.ObjectNode;
  * {@code big-id-last} (same, but the id comes after the result), {@code notify-me} (a
  * {@code notifications/message} then the result), {@code stderr} (100 KB to stderr, then echo),
  * {@code env} (result = this process's environment), {@code ask} (sends a server-initiated request
- * with id "s1" and answers with the result of the reply).
+ * with id "s1" and answers with the result of the reply), {@code stop-reading} (never reads stdin
+ * again and never replies).
  */
 public final class FakeStdioServer {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
@@ -46,6 +47,9 @@ public final class FakeStdioServer {
                 continue;
             }
             if (!msg.has("id")) continue; // notifications from the gateway are ignored
+            if ("stop-reading".equals(msg.get("method").asString())) {
+                Thread.sleep(Long.MAX_VALUE); // never read stdin again, so the gateway's writes back up
+            }
             Thread.ofVirtual().start(() -> handle(msg));
         }
     }
