@@ -1,0 +1,14 @@
+# Container paths for docker-compose.yml (SPRING_PROFILES_ACTIVE=docker). Replaces the whole
+# gateway.downstreams list from application.yml.
+gateway:
+  downstreams:
+    - id: fs
+      transport: STDIO
+      # Installed globally in the image at a pinned version (gateway/Dockerfile): no npx, no download
+      # at startup. /workspace is demo/workspace, mounted read-only.
+      command: [mcp-server-filesystem, /workspace]
+      timeout: 30s
+    - id: crm
+      transport: HTTP
+      url: http://mock-crm:8081/mcp
+      timeout: 30s

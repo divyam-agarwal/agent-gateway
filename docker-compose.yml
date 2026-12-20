@@ -1,0 +1,33 @@
+# M1 stack: the gateway in front of the official filesystem MCP server (stdio, inside the gateway
+# container) and the mock CRM (Streamable HTTP). Build the jars first:
+#   ./gradlew :gateway:bootJar :mock-crm:bootJar && docker compose up --build
+#
+# M1 has NO authentication: anyone who can reach port 8080 can call every tool. The port is
+# therefore published on 127.0.0.1 only.
+services:
+  mock-crm:
+    build:
+      context: .
+      dockerfile: mock-crm/Dockerfile
+    # Not published: only the gateway reaches it, over the compose network.
+    healthcheck:
+      # The JRE image has no curl/wget; a TCP connect via bash shows the server is listening.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+    depends_on:
+      mock-crm:
+        condition: service_healthy
+    volumes:
+      - ./demo/workspace:/workspace:ro
+    ports:
+      - "127.0.0.1:8080:8080"
