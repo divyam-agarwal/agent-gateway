@@ -116,4 +116,17 @@ class JsonRpcCodecTest {
         assertThat(GatewayErrors.error(IntNode.valueOf(2), GatewayErrors.METHOD_NOT_PERMITTED, "no"))
                 .isEqualTo(new ErrorResponse(IntNode.valueOf(2), -32601, "no", null));
     }
+
+    /** What is forwarded must be exactly what is later authorized: numbers may not be rounded in transit. */
+    @Test void numbersRoundTripExactly() throws Exception {
+        String json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"arguments\":"
+                + "{\"amount\":1.10000000000000000001,\"big\":123456789012345678901234567890,\"t\":1.50}}}";
+        String written = codec.write(codec.parse(json));
+        assertThat(written).contains("\"amount\":1.10000000000000000001")
+                .contains("\"big\":123456789012345678901234567890")
+                .contains("\"t\":1.50");
+        assertThat(codec.parse(written)).isEqualTo(codec.parse(json));
+    }
+
+    @Test void fractionalIdIsStillRejected() { assertCode("{\"jsonrpc\":\"2.0\",\"id\":1.0,\"method\":\"ping\"}", -32600); }
 }

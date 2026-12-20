@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -25,11 +26,20 @@ import tools.jackson.databind.node.ObjectNode;
  * {@code env} (result = this process's environment), {@code ask} (sends a server-initiated request
  * with id "s1" and answers with the result of the reply), {@code stop-reading} (never reads stdin
  * again and never replies).
+ *
+ * <p>MCP methods: {@code initialize} (answers protocol {@code 2025-11-25}; delayed by env
+ * {@code FAKE_INIT_DELAY_MS} if set), {@code tools/list} (two pages linked by {@code nextCursor}:
+ * {@code read_text_file} and {@code files.read}, then {@code write_file}), {@code tools/call}
+ * (refused with {@code -32600} unless {@code initialize} and {@code notifications/initialized} were
+ * seen; tool {@code die} exits; any other tool answers with its name, arguments, this process's pid
+ * and how many {@code initialize} requests it has seen).
  */
 public final class FakeStdioServer {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     private static final PrintStream OUT = new PrintStream(System.out, false, StandardCharsets.UTF_8);
     private static final Map<String, CompletableFuture<JsonNode>> AWAITING = new ConcurrentHashMap<>();
+    private static final AtomicInteger INITIALIZE_COUNT = new AtomicInteger();
+    private static volatile boolean initializedNotified;
 
     public static List<String> command() {
         String java = ProcessHandle.current().info().command().orElse(System.getProperty("java.home") + "/bin/java");
@@ -46,7 +56,10 @@ public final class FakeStdioServer {
                 if (waiter != null) waiter.complete(msg.get("result"));
                 continue;
             }
-            if (!msg.has("id")) continue; // notifications from the gateway are ignored
+            if (!msg.has("id")) { // other notifications from the gateway are ignored
+                if ("notifications/initialized".equals(msg.get("method").asString())) initializedNotified = true;
+                continue;
+            }
             if ("stop-reading".equals(msg.get("method").asString())) {
                 Thread.sleep(Long.MAX_VALUE); // never read stdin again, so the gateway's writes back up
             }
@@ -88,6 +101,38 @@ public final class FakeStdioServer {
                     AWAITING.put("s1", waiter);
                     write("{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"sampling/createMessage\",\"params\":{}}");
                     reply(id, waiter.get());
+                }
+                case "initialize" -> {
+                    String delay = System.getenv("FAKE_INIT_DELAY_MS");
+                    if (delay != null) Thread.sleep(Long.parseLong(delay));
+                    INITIALIZE_COUNT.incrementAndGet();
+                    reply(id, MAPPER.readTree("{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},"
+                            + "\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}"));
+                }
+                case "tools/list" -> {
+                    boolean secondPage = params != null && "page-2".equals(params.path("cursor").asString(null));
+                    reply(id, MAPPER.readTree(secondPage
+                            ? "{\"tools\":[{\"name\":\"write_file\",\"inputSchema\":{\"type\":\"object\"}}]}"
+                            : "{\"tools\":[{\"name\":\"read_text_file\",\"inputSchema\":{\"type\":\"object\"}},"
+                                    + "{\"name\":\"files.read\",\"inputSchema\":{\"type\":\"object\"}}],"
+                                    + "\"nextCursor\":\"page-2\"}"));
+                }
+                case "tools/call" -> {
+                    if (INITIALIZE_COUNT.get() == 0 || !initializedNotified) {
+                        write("{\"jsonrpc\":\"2.0\",\"id\":" + id
+                                + ",\"error\":{\"code\":-32600,\"message\":\"not initialized\"}}");
+                        return;
+                    }
+                    String tool = params.get("name").asString();
+                    if ("die".equals(tool)) Runtime.getRuntime().halt(3);
+                    ObjectNode result = MAPPER.createObjectNode();
+                    result.putArray("content").addObject().put("type", "text").put("text", "called " + tool);
+                    ObjectNode structured = result.putObject("structuredContent");
+                    structured.put("tool", tool);
+                    structured.set("arguments", params.get("arguments"));
+                    structured.put("pid", ProcessHandle.current().pid());
+                    structured.put("initializeCount", INITIALIZE_COUNT.get());
+                    reply(id, result);
                 }
                 default -> write("{\"jsonrpc\":\"2.0\",\"id\":" + id
                         + ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");

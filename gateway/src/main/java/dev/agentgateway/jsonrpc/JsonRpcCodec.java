@@ -11,18 +11,26 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.cfg.JsonNodeFeature;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Strict JSON-RPC 2.0 parser/writer. Anything ambiguous is rejected rather than interpreted, because
  * what this parser accepts is what the gateway authorizes and forwards. Duplicate keys and trailing
- * tokens are rejected so two parsers cannot read the same bytes differently.
+ * tokens are rejected so two parsers cannot read the same bytes differently, and numbers are kept
+ * exact (BigDecimal for fractions) so what is forwarded is byte-for-byte what was parsed.
  */
 public final class JsonRpcCodec {
     private static final JsonMapper MAPPER = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            // Numbers must survive parse/write unchanged: a double would round 1.10000000000000000001
+            // to 1.1, so the bytes forwarded would differ from those authorized. Integers already use
+            // the smallest exact type (int, long, BigInteger); BigInteger is not forced so that ids
+            // stay IntNode/LongNode.
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
             .build();
 
     public JsonRpcMessage parse(String json) throws JsonRpcException {

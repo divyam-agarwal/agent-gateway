@@ -1,0 +1,3 @@
+# Tests never spawn npx or need the mock CRM: no downstreams unless a test configures its own.
+gateway:
+  downstreams: []

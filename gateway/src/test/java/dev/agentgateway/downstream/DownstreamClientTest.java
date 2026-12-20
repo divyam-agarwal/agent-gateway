@@ -1,0 +1,251 @@
+package dev.agentgateway.downstream;
+
+import static dev.agentgateway.testsupport.StubDownstreamTransport.result;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+
+import dev.agentgateway.jsonrpc.JsonRpcMessage;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
+import dev.agentgateway.mockcrm.MockCrmApplication;
+import dev.agentgateway.testsupport.FakeStdioServer;
+import dev.agentgateway.testsupport.StubDownstreamTransport;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.IntNode;
+
+@Timeout(30)
+class DownstreamClientTest {
+    private static final int ONE_MIB = 1_048_576;
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private final JsonMapper mapper = JsonMapper.builder().build();
+    private StdioDownstreamTransport stdio;
+
+    @AfterEach void tearDown() {
+        if (stdio != null) stdio.close();
+    }
+
+    private DownstreamClient fakeServer(Map<String, String> env) throws IOException {
+        stdio = new StdioDownstreamTransport(FakeStdioServer.command(), env, ONE_MIB);
+        DownstreamClient client = new DownstreamClient("fs", stdio, TIMEOUT);
+        client.connect();
+        return client;
+    }
+
+    private static JsonNode structured(JsonRpcMessage m) {
+        assertThat(m).isInstanceOf(Response.class);
+        return ((Response) m).result().get("structuredContent");
+    }
+
+    private static void assertUnavailable(JsonRpcMessage m) {
+        assertThat(m).isInstanceOfSatisfying(ErrorResponse.class, e -> {
+            assertThat(e.code()).isEqualTo(-32001);
+            assertThat(e.id()).isNull();
+        });
+    }
+
+    // ---- against FakeStdioServer ----------------------------------------------------------------
+
+    /** The fake refuses tools/call until it has seen both initialize and notifications/initialized. */
+    @Test void connectPerformsHandshake() throws Exception {
+        DownstreamClient client = fakeServer(Map.of());
+        assertThat(client.serverId()).isEqualTo("fs");
+        assertThat(client.isAvailable()).isTrue();
+        JsonNode s = structured(client.callTool("read_text_file", mapper.readTree("{\"path\":\"a\"}")));
+        assertThat(s.get("tool").asString()).isEqualTo("read_text_file");
+        assertThat(s.get("arguments")).isEqualTo(mapper.readTree("{\"path\":\"a\"}"));
+        assertThat(s.get("initializeCount").asInt()).isEqualTo(1);
+    }
+
+    @Test void listToolsFollowsPagination() throws Exception {
+        List<JsonNode> tools = fakeServer(Map.of()).listTools();
+        assertThat(tools).extracting(t -> t.get("name").asString())
+                .containsExactly("read_text_file", "files.read", "write_file");
+    }
+
+    /**
+     * A respawned child is uninitialised. Between the restart signal and the end of the re-handshake,
+     * calls fail fast with -32001 rather than reaching it; afterwards they succeed on the new process,
+     * which has seen initialize.
+     */
+    @Test void reHandshakesAfterRestartAndFailsFastUntilDone() throws Exception {
+        DownstreamClient client = fakeServer(Map.of("FAKE_INIT_DELAY_MS", "1000"));
+        long firstPid = structured(client.callTool("echo", null)).get("pid").asLong();
+
+        var duringWindow = new CopyOnWriteArrayList<JsonRpcMessage>();
+        var restarted = new CountDownLatch(1);
+        stdio.onRestart(() -> { // registered after the client's own listener, so runs after it
+            duringWindow.add(client.callTool("echo", null));
+            restarted.countDown();
+        });
+
+        assertUnavailable(client.callTool("die", null)); // the crash fails the in-flight call
+        assertThat(restarted.await(10, TimeUnit.SECONDS)).isTrue();
+        assertUnavailable(duringWindow.getFirst());
+
+        long start = System.nanoTime();
+        JsonRpcMessage early = client.callTool("echo", null); // re-handshake still sleeping in initialize
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(200));
+        assertUnavailable(early);
+        assertThat(client.isAvailable()).isFalse();
+
+        await().atMost(Duration.ofSeconds(10)).until(client::isAvailable);
+        JsonNode s = structured(client.callTool("echo", null));
+        assertThat(s.get("pid").asLong()).isNotEqualTo(firstPid);
+        assertThat(s.get("initializeCount").asInt()).isEqualTo(1);
+    }
+
+    /** The SDK-based mock CRM accepts our handshake (and answers protocol 2025-11-25) over HTTP. */
+    @Test void connectsToMockCrmOverHttp() throws Exception {
+        try (ConfigurableApplicationContext crm = new SpringApplicationBuilder(MockCrmApplication.class)
+                .run("--server.port=0", "--logging.level.root=WARN");
+             var http = new HttpDownstreamTransport(
+                     URI.create("http://127.0.0.1:" + crm.getEnvironment().getProperty("local.server.port") + "/mcp"),
+                     HttpClient.newHttpClient(), ONE_MIB)) {
+            var client = new DownstreamClient("crm", http, TIMEOUT);
+            client.connect();
+            assertThat(client.isAvailable()).isTrue();
+            assertThat(client.listTools()).hasSize(3);
+        }
+    }
+
+    // ---- against a stub transport ---------------------------------------------------------------
+
+    @Test void handshakeSendsGatewayClientInfoThenInitialized() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> null);
+        new DownstreamClient("crm", t, TIMEOUT).connect();
+        assertThat(t.sent).containsExactly("initialize", "notifications/initialized");
+        JsonNode init = t.sentParams.getFirst();
+        assertThat(init.get("protocolVersion").asString()).isEqualTo("2025-11-25");
+        assertThat(init.get("clientInfo").get("name").asString()).isEqualTo("agent-gateway");
+        assertThat(init.get("capabilities").isObject()).isTrue();
+    }
+
+    @Test void connectFailsOnErrorOrUnsupportedProtocol() {
+        var refused = new StubDownstreamTransport((m, p) -> new ErrorResponse(null, -32001, "down", null));
+        var client = new DownstreamClient("crm", refused, TIMEOUT);
+        assertThatThrownBy(client::connect).isInstanceOf(IOException.class);
+        assertThat(client.isAvailable()).isFalse();
+
+        var old = new StubDownstreamTransport((m, p) ->
+                "initialize".equals(m) ? result("{\"protocolVersion\":\"2024-11-05\"}") : null);
+        var oldClient = new DownstreamClient("crm", old, TIMEOUT);
+        assertThatThrownBy(oldClient::connect).isInstanceOf(IOException.class).hasMessageContaining("2024-11-05");
+        assertThat(old.sent).containsExactly("initialize"); // never sent initialized
+    }
+
+    @Test void callBeforeConnectFailsFastWithoutForwarding() {
+        var t = new StubDownstreamTransport((m, p) -> null);
+        assertUnavailable(new DownstreamClient("crm", t, TIMEOUT).callTool("x", null));
+        assertThat(t.sent).isEmpty();
+    }
+
+    @Test void callToolSendsNameAndArgumentsAndReturnsDownstreamMessageAsIs() throws Exception {
+        var error = new ErrorResponse(IntNode.valueOf(1), -32602, "bad args", mapper.readTree("{\"why\":1}"));
+        var t = new StubDownstreamTransport((m, p) -> "tools/call".equals(m) ? error : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        JsonNode args = mapper.readTree("{\"amount\":5}");
+        assertThat(client.callTool("refund", args)).isSameAs(error);
+        assertThat(t.sentParams.getLast()).isEqualTo(mapper.readTree("{\"name\":\"refund\",\"arguments\":{\"amount\":5}}"));
+    }
+
+    @Test void restartSignalGatesCallsUntilReHandshake() throws Exception {
+        var initGate = new CompletableFuture<Void>();
+        var inits = new AtomicInteger();
+        var t = new StubDownstreamTransport((m, p) -> {
+            if ("initialize".equals(m) && inits.incrementAndGet() > 1) initGate.join(); // hold the re-handshake
+            return "tools/call".equals(m) ? result("{\"content\":[]}") : null;
+        });
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        t.fireRestart();
+        int sentBefore = t.sent.size();
+        assertUnavailable(client.callTool("x", null));
+        assertThatThrownBy(client::listTools).isInstanceOf(IOException.class);
+        assertThat(t.sent.subList(sentBefore, t.sent.size())).doesNotContain("tools/call", "tools/list");
+
+        initGate.complete(null);
+        await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);
+        assertThat(client.callTool("x", null)).isInstanceOf(Response.class);
+        assertThat(t.sent).containsSubsequence("initialize", "notifications/initialized", "initialize", "notifications/initialized");
+    }
+
+    @Test void handshakeSupersededByALaterRestartDoesNotMarkReady() throws Exception {
+        var holdSecond = new CompletableFuture<Void>();
+        var holdThird = new CompletableFuture<Void>();
+        var inits = new AtomicInteger();
+        var t = new StubDownstreamTransport((m, p) -> {
+            if ("initialize".equals(m)) {
+                int n = inits.incrementAndGet();
+                if (n == 2) holdSecond.join();
+                if (n == 3) holdThird.join();
+            }
+            return null;
+        });
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        t.fireRestart(); // handshake #2 starts and blocks
+        await().until(() -> inits.get() == 2);
+        t.fireRestart(); // handshake #3 starts and blocks; #2 is now stale
+        await().until(() -> inits.get() == 3);
+        holdSecond.complete(null);
+        Thread.sleep(200);
+        assertThat(client.isAvailable()).isFalse(); // a stale handshake must not reopen the gate
+        holdThird.complete(null);
+        await().atMost(Duration.ofSeconds(5)).until(client::isAvailable);
+    }
+
+    @Test void listToolsStopsOnRepeatedCursor() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> {
+            if (!"tools/list".equals(m)) return null;
+            String cursor = p == null ? null : p.get("cursor").asString();
+            if (cursor == null) return result("{\"tools\":[{\"name\":\"a\"}],\"nextCursor\":\"c1\"}");
+            if ("c1".equals(cursor)) return result("{\"tools\":[{\"name\":\"b\"}],\"nextCursor\":\"c2\"}");
+            return result("{\"tools\":[{\"name\":\"c\"}],\"nextCursor\":\"c1\"}"); // loops back
+        });
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        assertThat(client.listTools()).extracting(n -> n.get("name").asString()).containsExactly("a", "b", "c");
+    }
+
+    @Test void listToolsStopsAfterOneHundredPages() throws Exception {
+        var pages = new AtomicInteger();
+        var t = new StubDownstreamTransport((m, p) -> "tools/list".equals(m)
+                ? result("{\"tools\":[{\"name\":\"t" + pages.get() + "\"}],\"nextCursor\":\"c" + pages.incrementAndGet() + "\"}")
+                : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        assertThat(client.listTools()).hasSize(100);
+        assertThat(pages.get()).isEqualTo(100);
+    }
+
+    @Test void listToolsFailsOnErrorOrMalformedPage() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> "tools/list".equals(m) ? result("{\"tools\":\"nope\"}") : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        assertThatThrownBy(client::listTools).isInstanceOf(IOException.class);
+
+        var e = new StubDownstreamTransport((m, p) -> "tools/list".equals(m) ? new ErrorResponse(null, -32002, "timeout", null) : null);
+        var c2 = new DownstreamClient("crm", e, TIMEOUT);
+        c2.connect();
+        assertThatThrownBy(c2::listTools).isInstanceOf(IOException.class).hasMessageContaining("-32002");
+    }
+}

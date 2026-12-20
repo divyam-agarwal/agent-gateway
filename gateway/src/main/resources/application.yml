@@ -11,3 +11,16 @@ management:
     web:
       exposure:
         include: health
+
+# Downstream MCP servers. Ids must match ^[a-z][a-z0-9-]{0,31}$ (no dots: ADR-0004); tools are
+# offered to agents as <id>.<tool>. timeout defaults to 30s.
+gateway:
+  downstreams:
+    - id: fs
+      transport: STDIO
+      command: [npx, -y, "@modelcontextprotocol/server-filesystem@2.5.0", /workspace]
+      timeout: 30s
+    - id: crm
+      transport: HTTP
+      url: http://localhost:8081/mcp
+      timeout: 30s
