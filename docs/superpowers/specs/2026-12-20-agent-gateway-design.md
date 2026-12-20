@@ -1,6 +1,6 @@
 # Agent Gateway — Design
 
-Status: draft for approval · Date: 2026-12-20
+Status: draft for approval (owner decisions through 2026-12-20 incorporated) · Date: 2026-12-20
 
 ## 1. Intent and why
 
@@ -89,7 +89,8 @@ Agent ──MCP/HTTP + Bearer(Keycloak JWT)──▶ Gateway (single Spring Boot
                                              control plane: /admin API (agents, tools, policies, kill switch)
                                              token service: /.well-known/jwks.json (gateway signing key)
    Keycloak (authn)  Vault dev (downstream secrets)  Postgres (registry, audit)  Ollama/HF (Prompt Guard, opt.)
-   Downstream: official filesystem MCP server (repo dir mounted) · mock CRM MCP server (Java, SDK)
+   Downstream: official filesystem MCP server — stdio, spawned by the gateway as a child process
+               (demo repo mounted read-only) · mock CRM MCP server — Streamable HTTP (Java, SDK)
 ```
 One deployable for the MVP; control/data split is a package boundary, not a network one (ADR explains;
 split is a stretch).
@@ -117,6 +118,16 @@ split is a stretch).
   threat model. `jti` is kept for audit correlation. Time-to-effect = revoke call returns → first denied
   call and all in-flight calls aborted (measured).
 
+### 5.2a Downstream transports (owner decision: gateway speaks stdio too)
+- **Streamable HTTP** (mock CRM): gateway is an HTTP client; minted token sent as Bearer; server validates
+  via gateway JWKS.
+- **stdio** (official filesystem server): gateway spawns and supervises the process (gateway image includes
+  the Node runtime), speaks newline-delimited JSON-RPC over stdin/stdout, one process per tenant. No token
+  is sent (the server cannot validate one): enforcement for this server is entirely at the gateway, plus
+  OS-level confinement (read-only mount of the demo repo only, no credentials in the process environment).
+  The threat model states this trust difference explicitly — it is the realistic enterprise case.
+- Both sit behind one `DownstreamTransport` interface so the request lifecycle is transport-agnostic.
+
 ### 5.3 Request lifecycle (`POST /mcp`)
 1. Authenticate (5.2). Failure ⇒ 401 with `WWW-Authenticate` per MCP auth spec.
 2. Parse JSON-RPC (single message or batch per spec revision). Malformed ⇒ JSON-RPC error.
@@ -136,7 +147,9 @@ split is a stretch).
 4. Session: gateway issues its own `Mcp-Session-Id` to the agent and maps it to per-downstream sessions.
 5. Responses: JSON or SSE relayed. Result inspection operates on the complete `tools/call` result; results
    above a configured cap (default 1 MiB) are blocked, not buffered unbounded.
-6. Audit event emitted asynchronously (bounded queue; queue full ⇒ fail-closed for that call).
+6. Audit is **write-ahead** (owner decision): the decision record is committed to Postgres *before* the
+   call is forwarded; the outcome (result status, inspector verdict, latency) is appended after. Write
+   failure ⇒ call not forwarded. Denied calls are also recorded before the error is returned.
 
 ### 5.4 Policy (Cedar)
 - Entities: `Tenant`, `User` (in Tenant), `Agent` (owner: User, in Tenant), `Tool` (server, riskTier),
@@ -151,12 +164,16 @@ split is a stretch).
 
 ### 5.5 Failure modes (fail-closed by default)
 Keycloak JWKS unreachable ⇒ use cached keys until expiry, then deny. PDP error ⇒ deny. Vault error ⇒ deny.
-Downstream timeout ⇒ error to agent, audited. Inspector timeout/error ⇒ per tool `riskTier`: high ⇒ block,
+Downstream timeout ⇒ error to agent, audited. Stdio child process crash ⇒ in-flight calls fail, process
+restarted with backoff, audited. Inspector timeout/error ⇒ per tool `riskTier`: high ⇒ block,
 low ⇒ allow + flag (configurable). Audit sink down ⇒ fail-closed.
 
 ### 5.6 Audit
-Postgres table, append-only: ts, tenant, user, agent, act-chain, tool, args SHA-256, decision, policy IDs,
-policy version, inspector verdict, latency, `prev_hash`, `hash` (hash chain per tenant). Verification CLI.
+Write-ahead, two rows per allowed call (`DECISION` then `OUTCOME`, linked by call ID); one row per
+denial. Postgres, append-only: ts, tenant, user, agent, act-chain, tool, args SHA-256, decision, policy IDs,
+policy version, inspector verdict, latency, `prev_hash`, `hash` (hash chain per tenant, serialised per tenant by a row lock on the chain head). Verification CLI.
+The synchronous write is on the hot path: benchmarks report PDP latency and end-to-end latency (incl. the
+audit write) separately.
 OpenSearch is optional/stretch.
 
 ### 5.7 Guardrail hook
@@ -169,7 +186,7 @@ Micrometer → Prometheus (decision latency histogram, decisions by outcome); Op
 
 ## 6. Milestones (from brief; to be refined in the plan)
 M0 scaffold + compose (Keycloak, Vault, Postgres, fs server, mock CRM) + ADR template ·
-M1 transparent MCP proxy with namespacing (no auth) · M2 inbound OAuth + agent registry ·
+M1 transparent MCP proxy with namespacing (no auth), two downstream transports: Streamable HTTP and stdio · M2 inbound OAuth + agent registry ·
 M3 Cedar PDP, filtered listing, context policies, property tests · M4 mini-STS + Vault credential
 isolation · M5 audit chain + kill switch timing · M6 ContentInspector + README-injection demo ·
 M7 threat model, design doc, k6 benchmarks, video, blog. Stretch: HITL approval, A2A nested `act`,
