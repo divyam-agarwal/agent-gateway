@@ -10,5 +10,6 @@ dependencies {
     testImplementation(libs.spring.boot.starter.test)
     testImplementation(libs.spring.boot.resttestclient)
     testImplementation(libs.spring.boot.restclient)
+    testImplementation(project(":mock-crm"))
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
