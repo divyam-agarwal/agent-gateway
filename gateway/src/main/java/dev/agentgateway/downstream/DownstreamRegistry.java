@@ -1,5 +1,6 @@
 package dev.agentgateway.downstream;
 
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.time.Duration;
@@ -14,6 +15,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,7 @@ public class DownstreamRegistry implements AutoCloseable {
     private final Map<String, DownstreamClient> clients;
     private final List<DownstreamTransport> owned;
     private final List<Consumer<String>> initializedListeners = new CopyOnWriteArrayList<>();
+    private final List<BiConsumer<String, Notification>> notificationListeners = new CopyOnWriteArrayList<>();
     /** One virtual thread per server retrying while it is unavailable; null for the test constructor. */
     private final ExecutorService retries;
 
@@ -99,9 +102,18 @@ public class DownstreamRegistry implements AutoCloseable {
         initializedListeners.add(listener);
     }
 
+    /**
+     * Runs with a server's id and each notification it sends other than progress and logging (which
+     * {@link DownstreamClient} handles itself). Runs on that server's transport thread: must not block.
+     */
+    public void onServerNotification(BiConsumer<String, Notification> listener) {
+        notificationListeners.add(listener);
+    }
+
     private void forwardInitialized() {
         for (DownstreamClient c : clients.values()) {
             c.onInitialized(() -> initializedListeners.forEach(l -> l.accept(c.serverId())));
+            c.onNotification(n -> notificationListeners.forEach(l -> l.accept(c.serverId(), n)));
         }
     }
 

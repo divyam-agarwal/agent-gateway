@@ -19,8 +19,10 @@ import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
 import dev.agentgateway.proxy.MethodVerdicts.Verdict;
 import dev.agentgateway.proxy.ToolCatalog.Route;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -28,6 +30,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -36,8 +40,10 @@ import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
@@ -52,6 +58,12 @@ import tools.jackson.databind.node.ObjectNode;
  * not what some other binder made of it. Agent-chosen ids never reach a downstream (the transport
  * assigns wire ids); every reply carries the agent's own id node back, whatever the downstream sent.
  * Ambiguous framing (duplicate session or protocol headers) is rejected rather than interpreted.
+ *
+ * <p>Downstream→agent traffic (ADR-0003): a {@code tools/call} carrying a string or integer
+ * {@code _meta.progressToken}, from an agent that accepts {@code text/event-stream}, is answered with
+ * an event stream: the call's progress (at most {@value #MAX_RELAYED_PROGRESS} events, under the
+ * agent's own token), then the response, then the stream closes. {@code GET /mcp} opens the session's
+ * one notification stream ({@link AgentEventStreams}).
  */
 @RestController
 public class McpEndpointController {
@@ -61,6 +73,7 @@ public class McpEndpointController {
     static final String SERVER_NAME = "agent-gateway";
     static final String SERVER_VERSION = "0.1.0";
     static final int MAX_BODY_BYTES = 1_048_576;
+    static final int MAX_RELAYED_PROGRESS = 1000;
     private static final String SESSION_HEADER = "Mcp-Session-Id";
     private static final String PROTOCOL_HEADER = "MCP-Protocol-Version";
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
@@ -69,11 +82,14 @@ public class McpEndpointController {
     private final SessionManager sessions;
     private final ToolCatalog catalog;
     private final DownstreamRegistry registry;
+    private final AgentEventStreams streams;
 
-    public McpEndpointController(SessionManager sessions, ToolCatalog catalog, DownstreamRegistry registry) {
+    public McpEndpointController(SessionManager sessions, ToolCatalog catalog, DownstreamRegistry registry,
+            AgentEventStreams streams) {
         this.sessions = sessions;
         this.catalog = catalog;
         this.registry = registry;
+        this.streams = streams;
     }
 
     /** An early refusal: the HTTP status and the JSON-RPC error that explains it. */
@@ -89,7 +105,7 @@ public class McpEndpointController {
     }
 
     @PostMapping("/mcp")
-    public ResponseEntity<byte[]> post(HttpServletRequest request) {
+    public ResponseEntity<byte[]> post(HttpServletRequest request, HttpServletResponse response) {
         try {
             requireJsonContentType(request);
             requireAcceptable(request);
@@ -104,9 +120,41 @@ public class McpEndpointController {
                 return initialize(r, sessionId);
             }
             requireLiveSession(sessionId, id);
+            if (verdict == Verdict.CALL_TOOL && message instanceof Request r
+                    && acceptsEventStream(request) && hasProgressToken(r)) {
+                return streamToolCall(r, response);
+            }
             return dispatch(message, verdict);
         } catch (Rejection e) {
             return reply(e.status, e.error, null);
+        }
+    }
+
+    /**
+     * The session's notification stream. Requires {@code Accept: text/event-stream} (else 405) and a
+     * live session (400/404 as for POST); a session has at most one stream (else 409). Refusals are
+     * written directly, as JSON, because a successful answer is an emitter, not a body.
+     */
+    @GetMapping("/mcp")
+    public ResponseEntity<SseEmitter> get(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        try {
+            if (!acceptsEventStream(request)) {
+                throw new Rejection(HttpStatus.METHOD_NOT_ALLOWED, null, INVALID_REQUEST,
+                        "GET /mcp requires Accept: text/event-stream");
+            }
+            requireSupportedProtocolHeader(request, null);
+            McpSession session = requireLiveSession(singleHeader(request, SESSION_HEADER, null), null);
+            SseEmitter emitter = new SseEmitter(0L); // no timeout: it lives as long as the session
+            if (!streams.register(session.id(), emitter)) {
+                throw new Rejection(HttpStatus.CONFLICT, null, INVALID_REQUEST, "Session already has an event stream");
+            }
+            // Ended between the lookup and the registration: its end listener has already run.
+            if (sessions.find(session.id()).isEmpty()) streams.complete(session.id());
+            return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-cache").body(emitter);
+        } catch (Rejection e) {
+            if (e.status == HttpStatus.METHOD_NOT_ALLOWED) response.setHeader(HttpHeaders.ALLOW, "GET, POST, DELETE");
+            writeDirectly(response, reply(e.status, e.error, null));
+            return null;
         }
     }
 
@@ -178,30 +226,47 @@ public class McpEndpointController {
         return new Response(r.id(), result);
     }
 
+    /** A resolved {@code tools/call}: the downstream and exactly what will be forwarded to it. */
+    private record ToolCall(DownstreamClient client, String toolName, JsonNode arguments, JsonNode meta) {}
+
     /**
      * Forwards {@code name} (rewritten to the downstream's own tool name), {@code arguments} and
-     * {@code _meta} exactly as parsed; no other params field is forwarded. The answer is the
-     * downstream's, under the agent's id.
+     * {@code _meta} exactly as parsed, except {@code _meta.progressToken}, which never reaches a
+     * downstream; no other params field is forwarded. The answer is the downstream's, under the
+     * agent's id.
      */
     private JsonRpcMessage callTool(Request r) {
+        try {
+            ToolCall call = resolveCall(r);
+            return toAgent(r, call.client().callTool(call.toolName(), call.arguments(), call.meta()));
+        } catch (Rejection e) {
+            return e.error;
+        }
+    }
+
+    /** Validates params and resolves the tool; a refusal carries the JSON-RPC error (HTTP 200). */
+    private ToolCall resolveCall(Request r) throws Rejection {
         JsonNode params = r.params();
-        if (params == null || !params.isObject()) return invalidParams(r, "Invalid params: params must be an object");
+        if (params == null || !params.isObject()) throw invalidParams(r, "Invalid params: params must be an object");
         JsonNode name = params.get("name");
-        if (name == null || !name.isString()) return invalidParams(r, "Invalid params: name must be a string");
+        if (name == null || !name.isString()) throw invalidParams(r, "Invalid params: name must be a string");
         JsonNode arguments = params.get("arguments");
-        if (arguments != null && !arguments.isObject()) return invalidParams(r, "Invalid params: arguments must be an object");
+        if (arguments != null && !arguments.isObject()) throw invalidParams(r, "Invalid params: arguments must be an object");
         JsonNode meta = params.get("_meta");
-        if (meta != null && !meta.isObject()) return invalidParams(r, "Invalid params: _meta must be an object");
+        if (meta != null && !meta.isObject()) throw invalidParams(r, "Invalid params: _meta must be an object");
 
         Optional<Route> route = catalog.resolve(name.asString());
         if (route.isEmpty()) {
             log.debug("tools/call for unknown tool {}", safe(name.asString()));
-            return invalidParams(r, "Unknown tool");
+            throw invalidParams(r, "Unknown tool");
         }
         Optional<DownstreamClient> client = registry.get(route.get().serverId());
-        if (client.isEmpty()) return error(r.id(), DOWNSTREAM_UNAVAILABLE, "Downstream unavailable");
+        if (client.isEmpty()) throw new Rejection(HttpStatus.OK, r.id(), DOWNSTREAM_UNAVAILABLE, "Downstream unavailable");
+        return new ToolCall(client.get(), route.get().toolName(), arguments, meta);
+    }
 
-        JsonRpcMessage answer = client.get().callTool(route.get().toolName(), arguments, meta);
+    /** The downstream's answer under the agent's id. */
+    private static JsonRpcMessage toAgent(Request r, JsonRpcMessage answer) {
         return switch (answer) {
             case Response ok -> new Response(r.id(), ok.result());
             case ErrorResponse err -> new ErrorResponse(r.id(), err.code(), err.message(), err.data());
@@ -210,8 +275,94 @@ public class McpEndpointController {
         };
     }
 
-    private static ErrorResponse invalidParams(Request r, String message) {
-        return error(r.id(), INVALID_PARAMS, message);
+    private static boolean hasProgressToken(Request r) {
+        JsonNode params = r.params();
+        JsonNode meta = params != null && params.isObject() ? params.get("_meta") : null;
+        return meta != null && meta.isObject() && DownstreamClient.isProgressToken(meta.get("progressToken"));
+    }
+
+    /**
+     * Answers a {@code tools/call} that asked for progress with an event stream on this request's own
+     * (virtual) thread: progress events as the downstream sends them, then the response, then the end
+     * of the stream. The call runs on another virtual thread; the transport hands progress to a
+     * {@link ProgressRelay} without blocking. Invalid calls are still answered as plain JSON.
+     */
+    private ResponseEntity<byte[]> streamToolCall(Request r, HttpServletResponse response) {
+        ToolCall call;
+        try {
+            call = resolveCall(r);
+        } catch (Rejection e) {
+            return reply(e.status, e.error, null);
+        }
+        ProgressRelay relay = new ProgressRelay();
+        Thread.ofVirtual().name("mcp-tool-call").start(() -> {
+            JsonRpcMessage answer;
+            try {
+                answer = toAgent(r, call.client().callTool(call.toolName(), call.arguments(), call.meta(), relay::progress));
+            } catch (RuntimeException e) {
+                log.warn("tools/call to downstream {} failed", call.client().serverId(), e);
+                answer = error(r.id(), DOWNSTREAM_UNAVAILABLE, "Downstream unavailable");
+            }
+            relay.finish(answer);
+        });
+        response.setStatus(HttpStatus.OK.value());
+        response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache");
+        try {
+            OutputStream out = response.getOutputStream();
+            JsonRpcMessage event;
+            do {
+                event = relay.next();
+                out.write(sseEvent(event));
+                out.flush();
+            } while (event instanceof Notification);
+        } catch (IOException e) {
+            log.debug("agent closed a tool call's event stream: {}", e.toString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return null; // written directly
+    }
+
+    /** One SSE event; the codec writes single-line JSON, so the payload cannot add SSE fields. */
+    private byte[] sseEvent(JsonRpcMessage m) {
+        return ("event: message\ndata: " + codec.write(m) + "\n\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Progress for one call, handed over by the transport thread without blocking. Bounded twice:
+     * at most {@value #MAX_RELAYED_PROGRESS} events are relayed per call, and at most
+     * {@value #PROGRESS_BUFFER} wait for a slow agent (more are dropped; progress is advisory). The
+     * final answer is never dropped, and progress after it is.
+     */
+    static final class ProgressRelay {
+        static final int PROGRESS_BUFFER = 256;
+        private final BlockingQueue<JsonRpcMessage> queue = new LinkedBlockingQueue<>();
+        private int relayed; // guarded by this
+        private boolean finished; // guarded by this
+
+        synchronized void progress(Notification n) {
+            if (finished || relayed >= MAX_RELAYED_PROGRESS || queue.size() >= PROGRESS_BUFFER) {
+                log.debug("progress event dropped (finished, cap reached or agent too slow)");
+                return;
+            }
+            relayed++;
+            queue.add(n);
+        }
+
+        synchronized void finish(JsonRpcMessage answer) {
+            finished = true;
+            queue.add(answer);
+        }
+
+        JsonRpcMessage next() throws InterruptedException {
+            return queue.take();
+        }
+    }
+
+    private static Rejection invalidParams(Request r, String message) {
+        return new Rejection(HttpStatus.OK, r.id(), INVALID_PARAMS, message);
     }
 
     // ---- framing checks --------------------------------------------------------------------------
@@ -248,6 +399,18 @@ public class McpEndpointController {
             throw new Rejection(HttpStatus.NOT_ACCEPTABLE, null, INVALID_REQUEST,
                     "Accept must include application/json or text/event-stream");
         }
+    }
+
+    /** Whether {@code text/event-stream} is acceptable (q > 0); wildcards alone do not count. */
+    private static boolean acceptsEventStream(HttpServletRequest request) {
+        try {
+            for (MediaType type : MediaType.parseMediaTypes(Collections.list(request.getHeaders(HttpHeaders.ACCEPT)))) {
+                if (type.getQualityValue() > 0 && MediaType.TEXT_EVENT_STREAM.equalsTypeAndSubtype(type)) return true;
+            }
+        } catch (InvalidMediaTypeException e) {
+            return false;
+        }
+        return false;
     }
 
     /** Reads at most {@value #MAX_BODY_BYTES} bytes; anything longer is refused without buffering it. */
@@ -316,6 +479,12 @@ public class McpEndpointController {
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON);
         if (newSessionId != null) builder.header(SESSION_HEADER, newSessionId);
         return builder.body(codec.write(message).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeDirectly(HttpServletResponse response, ResponseEntity<byte[]> entity) throws IOException {
+        response.setStatus(entity.getStatusCode().value());
+        entity.getHeaders().forEach((name, values) -> values.forEach(v -> response.addHeader(name, v)));
+        response.getOutputStream().write(entity.getBody());
     }
 
     private static String kind(JsonRpcMessage m) {

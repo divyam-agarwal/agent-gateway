@@ -287,13 +287,13 @@ class McpEndpointTest {
         int mark = recordedCount();
         ResponseEntity<String> r = post(session, """
                 {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fs.echo_tool",
-                 "arguments":{"amount": 1.10000000000000000001},"_meta":{"progressToken":"t-1"}}}""");
+                 "arguments":{"amount": 1.10000000000000000001},"_meta":{"trace":"t-1"}}}""");
         assertThat(r.getStatusCode().value()).isEqualTo(200);
         List<String> seen = recordedSince(mark);
         assertThat(seen).hasSize(1);
         assertThat(seen.getFirst())
                 .contains("\"arguments\":{\"amount\":1.10000000000000000001}")
-                .contains("\"_meta\":{\"progressToken\":\"t-1\"}");
+                .contains("\"_meta\":{\"trace\":\"t-1\"}");
     }
 
     @Test void dottedToolNameRoutes() {

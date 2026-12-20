@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,7 +37,14 @@ import tools.jackson.databind.node.ObjectNode;
  * (refused with {@code -32600} unless {@code initialize} and {@code notifications/initialized} were
  * seen; tool {@code die} exits; any other tool first sleeps {@code arguments.sleepMs} if given, then
  * answers with its name, arguments, this process's pid and how many {@code initialize} requests it
- * has seen).
+ * has seen). Tools that make the server talk first: {@code emit-list-changed} (adds tool
+ * {@code arguments.add}, default {@code new_tool}, to the list, then sends two
+ * {@code notifications/tools/list_changed} 50 ms apart), {@code progress} (one progress notification
+ * with a token it was never given, then {@code arguments.count} (default 3) carrying
+ * {@code _meta.progressToken}, then a result whose {@code structuredContent.receivedToken} is the token
+ * it received), {@code ask-sampling} (sends a server-initiated request, method
+ * {@code arguments.method}, default {@code sampling/createMessage}, and answers with the reply it got
+ * in {@code structuredContent.reply}), {@code log} (a {@code notifications/message}, then a result).
  *
  * <p>Environment: {@code FAKE_TOOLS} (comma-separated names) replaces the two-page tool list with one
  * page of those tools; {@code FAKE_RECORD} names a file to which every line received on stdin is
@@ -47,6 +55,9 @@ public final class FakeStdioServer {
     private static final PrintStream OUT = new PrintStream(System.out, false, StandardCharsets.UTF_8);
     private static final Map<String, CompletableFuture<JsonNode>> AWAITING = new ConcurrentHashMap<>();
     private static final AtomicInteger INITIALIZE_COUNT = new AtomicInteger();
+    private static final AtomicInteger SERVER_REQUEST_IDS = new AtomicInteger();
+    /** Tools added by {@code emit-list-changed}; listed after the {@code FAKE_TOOLS} ones. */
+    private static final Set<String> ADDED_TOOLS = ConcurrentHashMap.newKeySet();
     private static volatile boolean initializedNotified;
 
     public static List<String> command() {
@@ -66,7 +77,7 @@ public final class FakeStdioServer {
             JsonNode msg = MAPPER.readTree(line);
             if (!msg.has("method")) {
                 CompletableFuture<JsonNode> waiter = AWAITING.remove(msg.get("id").asString());
-                if (waiter != null) waiter.complete(msg.get("result"));
+                if (waiter != null) waiter.complete(msg);
                 continue;
             }
             if (!msg.has("id")) { // other notifications from the gateway are ignored
@@ -113,7 +124,7 @@ public final class FakeStdioServer {
                     var waiter = new CompletableFuture<JsonNode>();
                     AWAITING.put("s1", waiter);
                     write("{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"sampling/createMessage\",\"params\":{}}");
-                    reply(id, waiter.get());
+                    reply(id, waiter.get().get("result"));
                 }
                 case "initialize" -> {
                     String delay = System.getenv("FAKE_INIT_DELAY_MS");
@@ -128,6 +139,9 @@ public final class FakeStdioServer {
                         ObjectNode page = MAPPER.createObjectNode();
                         var tools = page.putArray("tools");
                         for (String name : only.split(",")) {
+                            tools.addObject().put("name", name).putObject("inputSchema").put("type", "object");
+                        }
+                        for (String name : ADDED_TOOLS) {
                             tools.addObject().put("name", name).putObject("inputSchema").put("type", "object");
                         }
                         reply(id, page);
@@ -148,6 +162,7 @@ public final class FakeStdioServer {
                     }
                     String tool = params.get("name").asString();
                     if ("die".equals(tool)) Runtime.getRuntime().halt(3);
+                    if (downstreamTrafficTool(id, tool, params)) return;
                     JsonNode sleep = params.path("arguments").path("sleepMs");
                     if (sleep.isNumber()) Thread.sleep(sleep.asLong());
                     ObjectNode result = MAPPER.createObjectNode();
@@ -165,6 +180,67 @@ public final class FakeStdioServer {
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** The tools/call tools that make the server talk first; true if {@code tool} was one of them. */
+    private static boolean downstreamTrafficTool(JsonNode id, String tool, JsonNode params) throws Exception {
+        JsonNode arguments = params.path("arguments");
+        switch (tool) {
+            case "emit-list-changed" -> {
+                ADDED_TOOLS.add(arguments.path("add").asString("new_tool"));
+                write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}");
+                Thread.sleep(50);
+                write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}");
+                reply(id, textResult("changed"));
+            }
+            case "progress" -> {
+                JsonNode token = params.path("_meta").path("progressToken");
+                int count = arguments.path("count").asInt(3);
+                write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\","
+                        + "\"params\":{\"progressToken\":\"not-a-token-we-were-given\",\"progress\":99}}");
+                for (int i = 1; i <= count; i++) {
+                    ObjectNode n = MAPPER.createObjectNode();
+                    n.put("jsonrpc", "2.0");
+                    n.put("method", "notifications/progress");
+                    ObjectNode p = n.putObject("params");
+                    p.set("progressToken", token);
+                    p.put("progress", i);
+                    p.put("total", count);
+                    p.put("message", "step " + i);
+                    p.put("extra", "not relayed");
+                    write(MAPPER.writeValueAsString(n));
+                    if (count > 3) Thread.sleep(0, 200_000); // pace long runs so a reader can keep up
+                }
+                ObjectNode result = textResult("done");
+                result.putObject("structuredContent").set("receivedToken", token);
+                reply(id, result);
+            }
+            case "ask-sampling" -> {
+                String serverId = "s-" + SERVER_REQUEST_IDS.incrementAndGet();
+                var waiter = new CompletableFuture<JsonNode>();
+                AWAITING.put(serverId, waiter);
+                write("{\"jsonrpc\":\"2.0\",\"id\":\"" + serverId + "\",\"method\":\""
+                        + arguments.path("method").asString("sampling/createMessage") + "\",\"params\":{}}");
+                ObjectNode result = textResult("asked");
+                result.putObject("structuredContent").set("reply", waiter.get());
+                reply(id, result);
+            }
+            case "log" -> {
+                write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\","
+                        + "\"params\":{\"level\":\"info\",\"data\":\"secret log line\"}}");
+                reply(id, textResult("logged"));
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ObjectNode textResult(String text) {
+        ObjectNode result = MAPPER.createObjectNode();
+        result.putArray("content").addObject().put("type", "text").put("text", text);
+        return result;
     }
 
     private static void reply(JsonNode id, JsonNode result) {

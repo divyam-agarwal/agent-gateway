@@ -16,13 +16,17 @@ import tools.jackson.databind.node.IntNode;
 /**
  * In-memory {@link DownstreamTransport}: every request is answered synchronously by a handler.
  * {@code initialize} is answered with a valid 2025-11-25 result unless the handler answers it.
- * Records every method sent (requests and notifications) in order.
+ * Records every method sent (requests and notifications) in order, and every {@link #respond} reply.
+ * {@link #fireServerMessage} plays a server-initiated message to the listeners, synchronously, as a
+ * transport's reader thread would.
  */
 public final class StubDownstreamTransport implements DownstreamTransport {
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
 
     public final List<String> sent = new CopyOnWriteArrayList<>();
     public final List<JsonNode> sentParams = new CopyOnWriteArrayList<>();
+    public final List<JsonRpcMessage> responded = new CopyOnWriteArrayList<>();
+    private final List<Consumer<JsonRpcMessage>> serverListeners = new CopyOnWriteArrayList<>();
     private final BiFunction<String, JsonNode, JsonRpcMessage> handler;
     private final List<Runnable> restartListeners = new CopyOnWriteArrayList<>();
     private final List<Runnable> lostListeners = new CopyOnWriteArrayList<>();
@@ -49,6 +53,10 @@ public final class StubDownstreamTransport implements DownstreamTransport {
         restartListeners.forEach(Runnable::run);
     }
 
+    public void fireServerMessage(JsonRpcMessage message) {
+        serverListeners.forEach(l -> l.accept(message));
+    }
+
     @Override public void start() {}
 
     @Override
@@ -65,9 +73,9 @@ public final class StubDownstreamTransport implements DownstreamTransport {
     }
 
     @Override public void notify(String method, JsonNode params) { sent.add(method); }
-    @Override public void onServerMessage(Consumer<JsonRpcMessage> listener) {}
+    @Override public void onServerMessage(Consumer<JsonRpcMessage> listener) { serverListeners.add(listener); }
     @Override public void onRestart(Runnable listener) { restartListeners.add(listener); }
     @Override public void onConnectionLost(Runnable listener) { lostListeners.add(listener); }
-    @Override public void respond(JsonRpcMessage response) {}
+    @Override public void respond(JsonRpcMessage response) { responded.add(response); }
     @Override public void close() {}
 }

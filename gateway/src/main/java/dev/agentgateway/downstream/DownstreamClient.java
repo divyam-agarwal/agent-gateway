@@ -1,20 +1,27 @@
 package dev.agentgateway.downstream;
 
 import static dev.agentgateway.jsonrpc.GatewayErrors.DOWNSTREAM_UNAVAILABLE;
+import static dev.agentgateway.jsonrpc.GatewayErrors.METHOD_NOT_PERMITTED;
 import static dev.agentgateway.jsonrpc.GatewayErrors.error;
 
 import dev.agentgateway.jsonrpc.JsonRpcMessage;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Request;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,6 +46,12 @@ import tools.jackson.databind.node.ObjectNode;
  *   <li>Only allow-listed protocol versions are accepted.
  *   <li>Downstream answers to {@code tools/call} are returned unchanged (fail closed: never rewritten
  *       into a success). {@code tools/list} pagination is bounded against servers that never stop.
+ *   <li>Server-initiated traffic (ADR-0003): every request (sampling, elicitation, roots, anything) is
+ *       refused with {@code -32601}; the gateway declares no client capabilities, and a downstream must
+ *       not drive the agent's model or user without policy. Logging notifications are dropped.
+ *       Progress is relayed only for a call that asked for it, under a token the gateway generated:
+ *       the agent's token never reaches the downstream, and a downstream cannot address progress to a
+ *       call it was not given a token for.
  * </ul>
  *
  * <p>Blocking methods block only the caller's (virtual) thread; nothing is chained onto transport
@@ -52,7 +65,13 @@ public class DownstreamClient {
     static final Set<String> ACCEPTED_PROTOCOL_VERSIONS = Set.of("2025-11-25", "2025-06-18");
     static final int MAX_TOOL_PAGES = 100;
     static final Duration ON_DEMAND_RETRY_GAP = Duration.ofSeconds(1);
+    /** Longer progress messages are relayed without their {@code message}, bounding what a call buffers. */
+    static final int MAX_PROGRESS_MESSAGE_CHARS = 1024;
+    private static final String PROGRESS = "notifications/progress";
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
+
+    /** Where progress for one in-flight call goes: the agent's own token, and the call's relay. */
+    private record ProgressRoute(JsonNode agentToken, Consumer<Notification> relay) {}
 
     private final String serverId;
     private final DownstreamTransport transport;
@@ -72,6 +91,9 @@ public class DownstreamClient {
     private volatile boolean ready;
     private Long lastFailedHandshake; // System.nanoTime() of the last failed handshake, or null; guarded by gate
     private final List<Runnable> initializedListeners = new CopyOnWriteArrayList<>();
+    private final List<Consumer<Notification>> notificationListeners = new CopyOnWriteArrayList<>();
+    /** Gateway-generated progress token ⇒ route, for calls in flight only. */
+    private final Map<String, ProgressRoute> progressRoutes = new ConcurrentHashMap<>();
 
     public DownstreamClient(String serverId, DownstreamTransport transport, Duration timeout) {
         this.serverId = serverId;
@@ -79,6 +101,7 @@ public class DownstreamClient {
         this.timeout = timeout;
         transport.onConnectionLost(this::onConnectionLost);
         transport.onRestart(this::onRestart);
+        transport.onServerMessage(this::onServerMessage);
     }
 
     public String serverId() {
@@ -100,6 +123,14 @@ public class DownstreamClient {
      */
     public void onInitialized(Runnable listener) {
         initializedListeners.add(listener);
+    }
+
+    /**
+     * Receives the downstream's notifications other than progress and logging (e.g.
+     * {@code notifications/tools/list_changed}). Runs on the transport's thread: must not block.
+     */
+    public void onNotification(Consumer<Notification> listener) {
+        notificationListeners.add(listener);
     }
 
     /** Starts the transport and performs the MCP handshake. Throws if either fails. */
@@ -162,16 +193,50 @@ public class DownstreamClient {
     }
 
     /**
-     * As {@link #callTool(String, JsonNode)}, also forwarding the agent's {@code _meta} (e.g. a
-     * progress token) as given. {@code arguments} and {@code meta} are sent unchanged; null omits them.
+     * As {@link #callTool(String, JsonNode)}, also forwarding the agent's {@code _meta} object.
+     * {@code arguments} and {@code meta} are sent unchanged (null omits them), except that
+     * {@code meta.progressToken} is removed: the agent's token never reaches a downstream.
      */
     public JsonRpcMessage callTool(String toolName, JsonNode arguments, JsonNode meta) {
+        return callTool(toolName, arguments, meta, null);
+    }
+
+    /**
+     * As {@link #callTool(String, JsonNode, JsonNode)}, relaying progress. If {@code onProgress} is
+     * non-null and {@code meta.progressToken} is a string or integer, the downstream is sent a fresh
+     * gateway-generated token instead, and each {@code notifications/progress} it sends with that token
+     * while the call is in flight is passed to {@code onProgress} carrying the agent's token and only
+     * {@code progress}, {@code total} and {@code message}. {@code onProgress} runs on the transport's
+     * thread, before the call returns, and must not block.
+     */
+    public JsonRpcMessage callTool(String toolName, JsonNode arguments, JsonNode meta, Consumer<Notification> onProgress) {
         ObjectNode params = JSON.objectNode();
         params.put("name", toolName);
         if (arguments != null) params.set("arguments", arguments);
-        if (meta != null) params.set("_meta", meta);
-        CompletableFuture<JsonRpcMessage> answer = sendIfReady("tools/call", params);
-        return answer == null ? unavailable() : await(answer);
+        String gatewayToken = null;
+        if (meta instanceof ObjectNode agentMeta) {
+            ObjectNode sentMeta = agentMeta.deepCopy();
+            JsonNode agentToken = sentMeta.remove("progressToken");
+            if (onProgress != null && isProgressToken(agentToken)) {
+                gatewayToken = "gw-" + UUID.randomUUID();
+                sentMeta.put("progressToken", gatewayToken);
+                progressRoutes.put(gatewayToken, new ProgressRoute(agentToken, onProgress));
+            }
+            params.set("_meta", sentMeta);
+        } else if (meta != null) {
+            params.set("_meta", meta);
+        }
+        try {
+            CompletableFuture<JsonRpcMessage> answer = sendIfReady("tools/call", params);
+            return answer == null ? unavailable() : await(answer);
+        } finally {
+            if (gatewayToken != null) progressRoutes.remove(gatewayToken); // later progress is unknown, so dropped
+        }
+    }
+
+    /** MCP progress tokens are strings or integers. */
+    public static boolean isProgressToken(JsonNode token) {
+        return token != null && (token.isString() || token.isIntegralNumber());
     }
 
     /**
@@ -221,6 +286,60 @@ public class DownstreamClient {
             log.debug("downstream {} still unavailable: {}", serverId, e.getMessage());
         }
         return ready;
+    }
+
+    // ---- server-initiated traffic (ADR-0003) -----------------------------------------------------
+
+    /** Transport listener, on the transport's thread: everything here is non-blocking. */
+    private void onServerMessage(JsonRpcMessage message) {
+        switch (message) {
+            case Request r -> {
+                log.info("refused server-initiated request {} from downstream {}", safe(r.method()), serverId);
+                transport.respond(error(r.id(), METHOD_NOT_PERMITTED, "Not permitted by gateway"));
+            }
+            case Notification n when PROGRESS.equals(n.method()) -> relayProgress(n);
+            case Notification n when "notifications/message".equals(n.method()) ->
+                    log.debug("dropped logging notification from downstream {}", serverId);
+            case Notification n -> notificationListeners.forEach(l -> {
+                try {
+                    l.accept(n);
+                } catch (RuntimeException e) {
+                    log.warn("notification listener for downstream {} failed", serverId, e);
+                }
+            });
+            default -> log.debug("ignored unexpected {} from downstream {}", message.getClass().getSimpleName(), serverId);
+        }
+    }
+
+    private void relayProgress(Notification n) {
+        JsonNode params = n.params();
+        JsonNode token = params == null ? null : params.get("progressToken");
+        ProgressRoute route = token != null && token.isString() ? progressRoutes.get(token.asString()) : null;
+        if (route == null) {
+            log.debug("dropped progress for an unknown token from downstream {}", serverId);
+            return;
+        }
+        JsonNode progress = params.get("progress");
+        if (progress == null || !progress.isNumber()) {
+            log.debug("dropped progress without a numeric progress value from downstream {}", serverId);
+            return;
+        }
+        ObjectNode relayed = JSON.objectNode();
+        relayed.set("progressToken", route.agentToken());
+        relayed.set("progress", progress);
+        JsonNode total = params.get("total");
+        if (total != null && total.isNumber()) relayed.set("total", total);
+        JsonNode text = params.get("message");
+        if (text != null && text.isString() && text.asString().length() <= MAX_PROGRESS_MESSAGE_CHARS) {
+            relayed.set("message", text);
+        }
+        route.relay().accept(new Notification(PROGRESS, relayed));
+    }
+
+    /** Downstream-supplied text for logs: JSON-quoted (so control characters are escaped), length capped. */
+    private static String safe(String s) {
+        String capped = s == null ? "null" : s.length() > 128 ? s.substring(0, 128) : s;
+        return JSON.stringNode(capped).toString();
     }
 
     // ---- handshake ----------------------------------------------------------------------------

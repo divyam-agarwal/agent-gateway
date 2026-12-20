@@ -7,6 +7,8 @@ import static org.awaitility.Awaitility.await;
 
 import dev.agentgateway.jsonrpc.JsonRpcMessage;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.ErrorResponse;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Notification;
+import dev.agentgateway.jsonrpc.JsonRpcMessage.Request;
 import dev.agentgateway.jsonrpc.JsonRpcMessage.Response;
 import dev.agentgateway.mockcrm.MockCrmApplication;
 import dev.agentgateway.testsupport.FakeStdioServer;
@@ -360,5 +362,74 @@ class DownstreamClientTest {
         var c2 = new DownstreamClient("crm", e, TIMEOUT);
         c2.connect();
         assertThatThrownBy(c2::listTools).isInstanceOf(IOException.class).hasMessageContaining("-32002");
+    }
+
+    // ---- server-initiated traffic (ADR-0003) -------------------------------------------------------
+
+    private static Notification progress(String token, Object progress, String message) {
+        var params = JsonMapper.builder().build().createObjectNode();
+        params.put("progressToken", token);
+        if (progress instanceof Integer i) params.put("progress", i); else params.put("progress", String.valueOf(progress));
+        if (message != null) params.put("message", message);
+        return new Notification("notifications/progress", params);
+    }
+
+    /** The token the downstream is given is the gateway's; progress under it comes back under the agent's. */
+    @Test void progressIsRelayedUnderTheAgentsTokenWhileTheCallIsInFlight() throws Exception {
+        var holder = new StubDownstreamTransport[1];
+        var relayed = new CopyOnWriteArrayList<Notification>();
+        holder[0] = new StubDownstreamTransport((m, p) -> {
+            if (!"tools/call".equals(m)) return null;
+            String gatewayToken = p.get("_meta").get("progressToken").asString();
+            holder[0].fireServerMessage(progress(gatewayToken, 1, "half"));
+            holder[0].fireServerMessage(progress(gatewayToken, "not a number", null));
+            holder[0].fireServerMessage(progress(gatewayToken, 2, "x".repeat(DownstreamClient.MAX_PROGRESS_MESSAGE_CHARS + 1)));
+            holder[0].fireServerMessage(progress("someone-elses", 3, null));
+            return result("{\"content\":[]}");
+        });
+        var client = new DownstreamClient("crm", holder[0], TIMEOUT);
+        client.connect();
+        JsonNode meta = mapper.readTree("{\"progressToken\":7,\"trace\":\"t\"}");
+        assertThat(client.callTool("slow", null, meta, relayed::add)).isInstanceOf(Response.class);
+
+        JsonNode sentMeta = holder[0].sentParams.getLast().get("_meta");
+        assertThat(sentMeta.get("progressToken").asString()).startsWith("gw-");
+        assertThat(sentMeta.get("trace").asString()).isEqualTo("t");
+        assertThat(meta.get("progressToken").asInt()).isEqualTo(7); // the agent's node is not modified
+        assertThat(relayed).extracting(n -> n.params().toString()).containsExactly(
+                "{\"progressToken\":7,\"progress\":1,\"message\":\"half\"}",
+                "{\"progressToken\":7,\"progress\":2}");
+
+        // After the call returns its token is unknown: late progress is dropped.
+        holder[0].fireServerMessage(progress(sentMeta.get("progressToken").asString(), 9, null));
+        assertThat(relayed).hasSize(2);
+    }
+
+    @Test void agentProgressTokenIsNeverForwarded() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> "tools/call".equals(m) ? result("{\"content\":[]}") : null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        client.connect();
+        client.callTool("a", null, mapper.readTree("{\"progressToken\":\"agent\",\"k\":1}"));
+        assertThat(t.sentParams.getLast().get("_meta").toString()).isEqualTo("{\"k\":1}");
+        client.callTool("a", null, mapper.readTree("{\"progressToken\":{\"bad\":1}}"), n -> {});
+        assertThat(t.sentParams.getLast().get("_meta").toString()).isEqualTo("{}");
+    }
+
+    @Test void serverInitiatedRequestsAreRefusedAndOtherNotificationsPassedOn() throws Exception {
+        var t = new StubDownstreamTransport((m, p) -> null);
+        var client = new DownstreamClient("crm", t, TIMEOUT);
+        var notified = new CopyOnWriteArrayList<String>();
+        client.onNotification(n -> notified.add(n.method()));
+        client.connect();
+
+        t.fireServerMessage(new Request(mapper.readTree("\"s1\""), "sampling/createMessage", null));
+        t.fireServerMessage(new Request(IntNode.valueOf(2), "roots/list", null));
+        t.fireServerMessage(new Notification("notifications/message", null));
+        t.fireServerMessage(new Notification("notifications/tools/list_changed", null));
+
+        assertThat(t.responded).containsExactly(
+                new ErrorResponse(mapper.readTree("\"s1\""), -32601, "Not permitted by gateway", null),
+                new ErrorResponse(IntNode.valueOf(2), -32601, "Not permitted by gateway", null));
+        assertThat(notified).containsExactly("notifications/tools/list_changed");
     }
 }

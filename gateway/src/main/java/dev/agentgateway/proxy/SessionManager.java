@@ -5,10 +5,15 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -20,10 +25,12 @@ import org.springframework.stereotype.Component;
  * {@link #IDLE_TIMEOUT} is gone. Until inbound auth arrives (M2) anyone can {@code initialize}, so
  * without the cap the endpoint would let any caller grow gateway memory without limit. The count is
  * reserved before a session is stored, so concurrent creators cannot overshoot the cap. Expiry is
- * checked lazily on lookup, and expired sessions are swept when the cap is reached.
+ * checked lazily on lookup; expired sessions are also swept when the cap is reached and periodically
+ * by {@link AgentEventStreams}, so an idle session's event stream is closed even if nothing looks it up.
  */
 @Component
 public class SessionManager {
+    private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
     static final int MAX_SESSIONS = 10_000;
     static final Duration IDLE_TIMEOUT = Duration.ofMinutes(30);
     private static final int ID_BYTES = 32;
@@ -49,6 +56,7 @@ public class SessionManager {
     private final Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
     private final Map<String, Entry> sessions = new ConcurrentHashMap<>();
     private final AtomicInteger live = new AtomicInteger();
+    private final List<Consumer<String>> endedListeners = new CopyOnWriteArrayList<>();
     private final Clock clock;
     private final int maxSessions;
     private final Duration idleTimeout;
@@ -89,6 +97,14 @@ public class SessionManager {
         return Optional.of(entry.session);
     }
 
+    /**
+     * Runs with a session's id once when it ends (terminated, or found expired by a lookup or sweep),
+     * on the thread that ended it. Must not block.
+     */
+    public void onEnded(Consumer<String> listener) {
+        endedListeners.add(listener);
+    }
+
     /** Ends the session; a no-op for unknown ids. */
     public void terminate(String id) {
         if (id == null) return;
@@ -106,10 +122,19 @@ public class SessionManager {
 
     /** Frees the slot only if this call removed the entry, so a race cannot free it twice. */
     private void remove(String id, Entry entry) {
-        if (sessions.remove(id, entry)) live.decrementAndGet();
+        if (!sessions.remove(id, entry)) return;
+        live.decrementAndGet();
+        for (Consumer<String> listener : endedListeners) {
+            try {
+                listener.accept(id);
+            } catch (RuntimeException e) {
+                log.warn("session-ended listener failed", e);
+            }
+        }
     }
 
-    private void sweepExpired() {
+    /** Ends every session idle for longer than the timeout. */
+    void sweepExpired() {
         Instant now = clock.instant();
         sessions.forEach((id, entry) -> {
             if (expired(entry, now)) remove(id, entry);

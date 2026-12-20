@@ -7,8 +7,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -91,5 +93,23 @@ class SessionManagerTest {
         m.create("2025-11-25");
         m.create("2025-11-25");
         assertThatThrownBy(() -> m.create("2025-11-25")).isInstanceOf(SessionManager.TooManySessionsException.class);
+    }
+
+    @Test void endedListenersRunOnceOnTerminateAndOnExpiry() {
+        SessionManager m = new SessionManager(clock, 10, Duration.ofMinutes(30));
+        List<String> ended = new ArrayList<>();
+        m.onEnded(ended::add);
+        McpSession terminated = m.create("2025-11-25");
+        McpSession lookedUp = m.create("2025-11-25");
+        McpSession swept = m.create("2025-11-25");
+
+        m.terminate(terminated.id());
+        m.terminate(terminated.id());
+        assertThat(ended).containsExactly(terminated.id());
+
+        clock.advance(Duration.ofMinutes(30));
+        assertThat(m.find(lookedUp.id())).isEmpty();
+        m.sweepExpired();
+        assertThat(ended).containsExactly(terminated.id(), lookedUp.id(), swept.id());
     }
 }
