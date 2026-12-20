@@ -1,11 +1,50 @@
-# M1 stack: the gateway in front of the official filesystem MCP server (stdio, inside the gateway
-# container) and the mock CRM (Streamable HTTP). From a clean clone, one command; the images build
-# their own jars:
+# M2 stack: Keycloak (two demo realms = two tenants), Postgres (the gateway's agent registry), the
+# gateway, and behind it the official filesystem MCP server (stdio, inside the gateway container) and
+# the mock CRM (Streamable HTTP). From a clean clone, one command; the images build their own jars:
 #   docker compose up --build
+# then run demo/m2-demo.sh.
 #
-# M1 has NO authentication: anyone who can reach port 8080 can call every tool. The port is
-# therefore published on 127.0.0.1 only.
+# DEMO ONLY: every password and client secret here and in deploy/keycloak/*.json is a public
+# "demo-only-..." placeholder. Published ports are bound to 127.0.0.1.
 services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: demo-only-registry-password
+    # Not published: only the gateway reaches it, over the compose network. No volume: the registry
+    # starts empty on every `up` (the demo registers its agent).
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gateway", "-d", "gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  keycloak:
+    image: keycloak/keycloak:26.8.3
+    # Dev mode (in-container file store, HTTP) importing the committed demo realms at startup.
+    command: ["start-dev", "--import-realm"]
+    environment:
+      # One public URL for everybody: agents on the host and the gateway both see
+      # iss = http://localhost:8180/realms/<realm>. The gateway fetches keys over the compose network
+      # (jwks-uri in application-docker.yml), never from a URL taken from a token.
+      KC_HOSTNAME: http://localhost:8180
+      KC_HEALTH_ENABLED: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: demo-only-keycloak-admin-password
+    volumes:
+      - ./deploy/keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "127.0.0.1:8180:8080"
+    healthcheck:
+      # No curl in the image: ask the management port's readiness endpoint over bash's /dev/tcp.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+
   mock-crm:
     build:
       context: .
@@ -27,7 +66,12 @@ services:
     init: true
     environment:
       SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_PASSWORD: demo-only-registry-password
     depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
       mock-crm:
         condition: service_healthy
     volumes:

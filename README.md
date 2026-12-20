@@ -5,7 +5,8 @@ agent, acting for which user, was allowed to call which tool on which resource. 
 of the agents' MCP tool calls and answers that on every call: identity, policy decision, a gateway-minted
 scoped token, forward, inspect the result, audit, plus an instant kill switch.
 
-**Status: M1 complete** (transparent MCP proxy; no auth yet). See `docs/adr/` for design decisions and
+**Status: M2 complete** (transparent MCP proxy with inbound OAuth: every `/mcp` call carries a
+validated Keycloak access token, and only registered agents are served). See `docs/adr/` for design decisions and
 `docs/superpowers/specs/` for the full design.
 
 ## Architecture
@@ -22,49 +23,64 @@ Agent ──MCP/HTTP + Bearer(Keycloak JWT)──▶ Gateway (single Spring Boot
 
 Target architecture; components arrive milestone by milestone.
 
-## Quickstart (M1)
+## Quickstart (M2)
 
-> **Warning: M1 has no authentication.** Anyone who can reach the gateway's port can call every
-> tool of every downstream server. `docker-compose.yml` therefore publishes it on `127.0.0.1` only;
-> keep it that way and do not expose it on a network until inbound auth lands (M2).
-
-Prerequisites: Docker (with Compose). The images build their own jars, so nothing needs to be
-built on the host. (JDK 21 and, for the stdio end-to-end test, Node 22 are only needed to run
-`./gradlew build` on the host.)
+Prerequisites: Docker (with Compose); `bash`, `curl` and `jq` for the demo script. The images build
+their own jars, so nothing needs to be built on the host. (JDK 21 and, for the stdio end-to-end test,
+Node 22 are only needed to run `./gradlew build` on the host.)
 
 ```
 docker compose up --build -d
+demo/m2-demo.sh
+docker compose down -v
 ```
 
-This starts the gateway on `http://localhost:8080/mcp` with two downstream servers:
+This starts, all published on `127.0.0.1` only:
 
-- `fs` — the official filesystem MCP server (`@modelcontextprotocol/server-filesystem@2.5.0`, stdio,
-  a child process of the gateway) serving `demo/workspace`, mounted read-only at `/workspace`;
-- `crm` — the mock CRM MCP server (Streamable HTTP, `http://mock-crm:8081/mcp`, not published).
+- the gateway on `http://localhost:8080/mcp`;
+- Keycloak 26.8.3 on `http://localhost:8180` (dev mode) with two demo realms, one per tenant, imported
+  from `deploy/keycloak/`: **acme** (users `alice`, `bob`, `acme-admin`; agent clients `coding-agent`,
+  `support-agent`; admin client `gateway-admin-cli`) and **globex** (users `carol`, `globex-admin`;
+  agent client `coding-agent`; `gateway-admin-cli`);
+- Postgres 18 for the gateway's agent registry (not published; empty on every `up`);
+- behind the gateway: `fs`, the official filesystem MCP server
+  (`@modelcontextprotocol/server-filesystem@2.5.0`, stdio, a child process of the gateway) serving
+  `demo/workspace` read-only at `/workspace`, and `crm`, the mock CRM MCP server (Streamable HTTP,
+  not published). Their tools are offered as `fs.<tool>` and `crm.<tool>`.
 
-Their tools are offered as `fs.<tool>` and `crm.<tool>`. Try it with curl:
+`demo/m2-demo.sh` gets an admin token for `acme-admin` and registers `coding-agent` with the admin
+API, gets Alice's token for `coding-agent`, then `initialize`, `tools/list` and
+`fs.read_text_file` on `/workspace/src/hello.txt` through the gateway; then the admin revokes the
+agent and the same call is refused with HTTP 403 (`-32005`) before anything is forwarded.
 
-```
-curl -si -X POST localhost:8080/mcp \
-  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
-# copy the Mcp-Session-Id response header, then:
-SID=<session id>
-H=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'
-   -H "Mcp-Session-Id: $SID" -H 'MCP-Protocol-Version: 2025-11-25')
-curl -s -X POST localhost:8080/mcp "${H[@]}" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-curl -s -X POST localhost:8080/mcp "${H[@]}" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-curl -s -X POST localhost:8080/mcp "${H[@]}" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fs.read_text_file","arguments":{"path":"/workspace/src/hello.txt"}}}'
-curl -s -X POST localhost:8080/mcp "${H[@]}" \
-  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"crm.get_deal","arguments":{"dealId":"D-100"}}}'
-```
+What the gateway enforces (ADR-0005, ADR-0006):
 
-To use an MCP client instead, point it at the Streamable HTTP URL `http://localhost:8080/mcp`
-(no authentication). Only `tools/*` and `ping` are served; `resources/*`, `prompts/*` and every
-other method are refused with `-32601` (ADR-0003).
+- `/mcp` and `/admin/**` need `Authorization: Bearer <access token>` from a configured realm
+  (`iss` on the allow-list, RS256, `aud` containing `http://localhost:8080/mcp`, `typ` `Bearer`,
+  `azp` and `sub` present). Otherwise 401 with
+  `WWW-Authenticate: Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource/mcp"`.
+- The calling agent (`azp`) must be registered and active in the caller's tenant (else 403); each MCP
+  session belongs to the (tenant, user, agent) that created it (anyone else gets 404); at most 10 live
+  sessions per principal.
+- `/admin/agents` needs the realm role `gateway-admin` and only ever acts on the admin's own tenant.
 
-Stop the stack with `docker compose down`.
+> **Demo-only credentials.** Every password and client secret in `deploy/keycloak/*.json` and
+> `docker-compose.yml` is a public `demo-only-…` placeholder (user `alice` has password
+> `demo-only-alice-password`; the acme `coding-agent` secret is `demo-only-acme-coding-agent-secret`;
+> the Keycloak admin console at `http://localhost:8180` is `admin` / `demo-only-keycloak-admin-password`).
+> Never reuse them, and do not expose this stack on a network.
+>
+> The demo clients have the Resource Owner Password grant ("direct access grants") enabled so the
+> script can get Alice's token without a browser. That grant is deprecated in OAuth 2.1 and is
+> confined to these demo realms: **production agents use the authorization code flow with PKCE**
+> (the demo agent clients already require S256 PKCE for it). The gateway validates the resulting
+> access token identically either way.
+
+To use your own MCP client, point it at the Streamable HTTP URL `http://localhost:8080/mcp` and have it
+send a bearer token obtained from
+`http://localhost:8180/realms/acme/protocol/openid-connect/token` for a registered agent client.
+Only `tools/*` and `ping` are served; `resources/*`, `prompts/*` and every other method are refused
+with `-32601` (ADR-0003).
 
 If your network intercepts TLS, the image builds' npm and Maven downloads need your proxy's CA
 bundle: pass it as the optional build secret `extra_ca_certs` (for example via a `build.secrets`
@@ -80,4 +96,5 @@ an image.
 Requires JDK 21. The end-to-end test (`EndToEndTest`: the official MCP Java SDK client against the
 gateway, with the real filesystem server and the mock CRM behind it) also needs Node 22 and npm; it
 installs the pinned filesystem server into `gateway/build/e2e-node` and is skipped where Node is
-absent.
+absent. `KeycloakEndToEndTest` runs Keycloak 26.8.3 (importing the committed realm exports) and
+Postgres 18 with Testcontainers, so the build needs Docker.

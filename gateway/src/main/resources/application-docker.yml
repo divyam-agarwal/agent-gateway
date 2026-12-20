@@ -1,6 +1,26 @@
-# Container paths for docker-compose.yml (SPRING_PROFILES_ACTIVE=docker). Replaces the whole
-# gateway.downstreams list from application.yml.
+# Container settings for docker-compose.yml (SPRING_PROFILES_ACTIVE=docker). Replaces the whole
+# gateway.downstreams and gateway.tenants lists from application.yml.
+
+# The agent registry (Postgres service "postgres"). The password comes from the environment
+# (SPRING_DATASOURCE_PASSWORD in docker-compose.yml). A short connection timeout makes a registry
+# outage a fast 503 rather than a 30 s hang per request.
+spring:
+  datasource:
+    url: jdbc:postgresql://postgres:5432/gateway
+    username: gateway
+    hikari:
+      connection-timeout: 3000 # ms (HikariConfig takes a long, not a Duration)
+
 gateway:
+  # Both demo realms (deploy/keycloak). issuer is Keycloak's public URL (KC_HOSTNAME), which agents on
+  # the host and the gateway agree on; keys are fetched over the compose network.
+  tenants:
+    - id: acme
+      issuer: http://localhost:8180/realms/acme
+      jwks-uri: http://keycloak:8080/realms/acme/protocol/openid-connect/certs
+    - id: globex
+      issuer: http://localhost:8180/realms/globex
+      jwks-uri: http://keycloak:8080/realms/globex/protocol/openid-connect/certs
   downstreams:
     - id: fs
       transport: STDIO

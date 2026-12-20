@@ -99,9 +99,10 @@ anything not listed is refused.
   re-handshake of that server; it is not pushed when it happens.
 - **One downstream session per server, shared by all agents** (`DownstreamRegistry`). This deviates
   from spec §5.3.4, which maps each agent session to its own downstream sessions and tears them down
-  on `DELETE`. With a single trust domain and no authentication (M1) this is harmless; once M2 adds
-  tenants and users it becomes a cross-principal channel (server-side session state is visible to
-  every caller). It will be designed in M2 together with per-tenant stdio processes.
+  on `DELETE`. With a single trust domain and no authentication (M1) this was harmless; since M2 added
+  tenants and users it is a cross-principal channel (server-side session state is visible to every
+  caller, across tenants). It remains so **until M2.5**, which designs per-principal downstream
+  sessions together with per-tenant stdio processes.
 
 ## Opting in later
 

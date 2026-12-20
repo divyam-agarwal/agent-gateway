@@ -1,0 +1,131 @@
+{
+  "realm": "globex",
+  "displayName": "Globex (DEMO ONLY: every password and secret here is a public placeholder)",
+  "enabled": true,
+  "sslRequired": "external",
+  "defaultSignatureAlgorithm": "RS256",
+  "accessTokenLifespan": 300,
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "bruteForceProtected": true,
+  "roles": {
+    "realm": [
+      {
+        "name": "gateway-admin",
+        "description": "May manage this tenant's agents in the gateway registry (/admin/agents)."
+      }
+    ]
+  },
+  "users": [
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@globex.example",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Globex",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only-carol-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-globex"
+      ]
+    },
+    {
+      "username": "globex-admin",
+      "enabled": true,
+      "email": "globex-admin@globex.example",
+      "emailVerified": true,
+      "firstName": "Globex",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only-globex-admin-password",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-globex",
+        "gateway-admin"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "coding-agent",
+      "name": "Coding agent",
+      "description": "Demo agent client. DEMO ONLY: the secret is a public placeholder and direct access grants (ROPC) are enabled only so the demo and tests can get a user's token headlessly; production agents use authorization code + PKCE.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "demo-only-globex-coding-agent-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "redirectUris": [
+        "http://127.0.0.1:8765/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "access.token.signed.response.alg": "RS256",
+        "id.token.signed.response.alg": "RS256"
+      },
+      "protocolMappers": [
+        {
+          "name": "gateway-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "http://localhost:8080/mcp",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "gateway-admin-cli",
+      "name": "Gateway admin CLI",
+      "description": "Public client for gateway admins' tokens (realm role gateway-admin). DEMO ONLY: direct access grants are enabled so the demo can get an admin token headlessly.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "attributes": {
+        "access.token.signed.response.alg": "RS256",
+        "id.token.signed.response.alg": "RS256"
+      },
+      "protocolMappers": [
+        {
+          "name": "gateway-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "http://localhost:8080/mcp",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ]
+}
