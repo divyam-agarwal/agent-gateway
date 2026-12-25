@@ -16,9 +16,7 @@ dependencies {
     testImplementation(libs.spring.boot.starter.security.oauth2.resource.server.test)
     testImplementation(libs.spring.boot.resttestclient)
     testImplementation(libs.spring.boot.restclient)
-    testImplementation(libs.spring.boot.testcontainers)
     testImplementation(libs.testcontainers.postgresql)
-    testImplementation(libs.testcontainers.junit.jupiter)
     testImplementation(project(":mock-crm"))
     // MCP Java SDK as an independent agent-side client in the end-to-end test only (never main: ADR-0001).
     testImplementation(platform(libs.mcp.bom))
