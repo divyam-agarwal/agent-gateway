@@ -2,11 +2,17 @@ package dev.agentgateway.identity;
 
 import dev.agentgateway.registry.AgentAuthorizationFilter;
 import dev.agentgateway.registry.AgentRegistry;
+import java.util.List;
+import java.util.Set;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.authorization.AuthorityAuthorizationManager;
+import org.springframework.security.authorization.AuthorizationDecision;
+import org.springframework.security.authorization.AuthorizationManager;
+import org.springframework.security.authorization.AuthorizationManagers;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -14,6 +20,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtIss
 import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 
 /**
  * Who may reach what. Two filter chains, both stateless (no HTTP session, no cookies) and both
@@ -30,9 +37,13 @@ import org.springframework.security.web.SecurityFilterChain;
  *       request's Host header. Keeping {@code /.well-known/**} out of the API chain means that filter
  *       never sees a request; {@link ResourceMetadataController} serves the document from
  *       configuration instead.
- *   <li><b>API</b> (everything else: {@code /mcp}, {@code /admin/**} (realm role {@code gateway-admin}), unmapped paths, the error
- *       page): a valid bearer token from one of the configured tenants. Tokens are read from the
- *       {@code Authorization} header only ({@link DefaultBearerTokenResolver} defaults: no query or
+ *   <li><b>API</b> (everything else: {@code /mcp}, {@code /admin/**}, unmapped paths, the error
+ *       page): a valid bearer token from one of the configured tenants. {@code /admin/**} also needs
+ *       realm role {@code gateway-admin} <em>and</em> a token issued to one of
+ *       {@code gateway.admin-clients} ({@code azp}; default {@code gateway-admin-cli}), else 403:
+ *       Keycloak copies a user's realm roles into tokens for every client, so the role alone would
+ *       let an agent acting for an admin administer agents, itself included (ADR-0006). Tokens are
+ *       read from the {@code Authorization} header only ({@link DefaultBearerTokenResolver} defaults: no query or
  *       form parameter), so they do not end up in access logs, proxies or browser history. The
  *       token's {@code iss} picks the tenant via {@link TenantJwtDecoders}; an issuer outside the
  *       allow-list is refused without any network call.
@@ -43,9 +54,10 @@ import org.springframework.security.web.SecurityFilterChain;
  * only turn some 401s into 403s. Every refusal goes through {@link BearerChallengeEntryPoint}.
  *
  * <p>In the API chain, {@link AgentAuthorizationFilter} runs right after bearer authentication on
- * {@code /mcp} (every dispatch, async included): a valid token is not enough, its agent must be
- * registered and ACTIVE in the token's tenant. There is no default {@link AgentRegistry}: without one
- * this configuration cannot be built and the application does not start.
+ * every request except {@code /admin/**} (every dispatch, async included): a valid token is not
+ * enough, its agent must be registered and ACTIVE in the token's tenant. There is no default
+ * {@link AgentRegistry}: without one this configuration cannot be built and the application does not
+ * start.
  */
 @Configuration
 @EnableConfigurationProperties(IdentityProperties.class)
@@ -73,12 +85,13 @@ public class SecurityConfig {
     @Bean
     @Order(2)
     SecurityFilterChain api(HttpSecurity http, TenantJwtDecoders tenants, BearerChallengeEntryPoint challenge,
-            AgentRegistry agents) throws Exception {
+            AgentRegistry agents, IdentityProperties identity) throws Exception {
         return http
                 .authorizeHttpRequests(auth -> auth
                         // The role carries no tenant; AdminAgentsController scopes every call to the
-                        // caller's own tenant. AgentAuthorizationFilter does not run here (/mcp only).
-                        .requestMatchers("/admin/**").hasRole(ADMIN_ROLE)
+                        // caller's own tenant. AgentAuthorizationFilter does not run here: an admin is
+                        // a user of an admin client, not an agent.
+                        .requestMatchers(AgentAuthorizationFilter.ADMIN_PATHS).access(admin(identity.adminClients()))
                         .anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs
                         .authenticationManagerResolver(new JwtIssuerAuthenticationManagerResolver(tenants))
@@ -92,5 +105,14 @@ public class SecurityConfig {
                 .csrf(AbstractHttpConfigurer::disable)
                 .requestCache(AbstractHttpConfigurer::disable)
                 .build();
+    }
+
+    /** Role {@value #ADMIN_ROLE} and {@code azp} in {@code adminClients}; anything else is denied (403). */
+    static AuthorizationManager<RequestAuthorizationContext> admin(List<String> adminClients) {
+        Set<String> clients = Set.copyOf(adminClients);
+        AuthorizationManager<RequestAuthorizationContext> adminClient = (authentication, context) ->
+                new AuthorizationDecision(authentication.get() instanceof CallerAuthentication caller
+                        && clients.contains(caller.caller().agentClientId()));
+        return AuthorizationManagers.allOf(AuthorityAuthorizationManager.hasRole(ADMIN_ROLE), adminClient);
     }
 }

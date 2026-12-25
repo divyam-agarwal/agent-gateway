@@ -15,7 +15,10 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.convention.TestBean;
 
-/** {@code gateway.resource-id}/{@code gateway.tenants} bind next to {@code gateway.downstreams}. */
+/**
+ * {@code gateway.resource-id}/{@code gateway.tenants}/{@code gateway.admin-clients} bind next to
+ * {@code gateway.downstreams}.
+ */
 @SpringBootTest
 @ActiveProfiles("test")
 class IdentityPropertiesBindingTest {
@@ -28,6 +31,8 @@ class IdentityPropertiesBindingTest {
 
     @DynamicPropertySource static void identity(DynamicPropertyRegistry r) {
         TestIdentity.register(r, "acme", "globex");
+        r.add("gateway.admin-clients[0]", () -> "gateway-admin-cli");
+        r.add("gateway.admin-clients[1]", () -> "ops-console");
     }
 
     @Autowired IdentityProperties properties;
@@ -37,6 +42,7 @@ class IdentityPropertiesBindingTest {
     @Test void tenantsAndResourceIdBindFromConfiguration() {
         assertThat(properties.resourceId()).isEqualTo(TestIdentity.RESOURCE_ID);
         assertThat(properties.tenants()).containsExactly(TestIdentity.tenant("acme"), TestIdentity.tenant("globex"));
+        assertThat(properties.adminClients()).containsExactly("gateway-admin-cli", "ops-console");
         assertThat(downstreams.all()).isEmpty();
     }
 

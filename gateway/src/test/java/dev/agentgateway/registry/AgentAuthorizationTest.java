@@ -42,7 +42,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * The per-request agent check on {@code /mcp}: after the token is validated, (tenant, {@code azp})
+ * The per-request agent check on {@code /mcp} (and every other API path but {@code /admin/**}): after the token is validated, (tenant, {@code azp})
  * must be a registered, ACTIVE agent, on every method and on the async re-dispatch, or the request is
  * refused before the controller runs (so nothing reaches a downstream).
  */
@@ -316,12 +316,33 @@ class AgentAuthorizationTest {
         assertThat(fresh.getContentAsString()).contains("-32005");
     }
 
-    @Test void otherPathsAreNotChecked() throws Exception {
+    @Test void adminPathsAreNotChecked() throws Exception {
         AgentAuthorizationFilter filter = new AgentAuthorizationFilter(agents);
         SecurityContextHolder.getContext().setAuthentication(
                 new CallerAuthentication(new CallerIdentity("acme", "alice", "stranger-agent"), List.of()));
-        MockFilterChain chain = new MockFilterChain();
-        filter.doFilter(new MockHttpServletRequest("GET", "/admin/agents"), new MockHttpServletResponse(), chain);
-        assertThat(chain.getRequest()).isNotNull();
+        for (String path : List.of("/admin", "/admin/agents", "/admin/agents/x/revoke")) {
+            MockFilterChain chain = new MockFilterChain();
+            filter.doFilter(new MockHttpServletRequest("GET", path), new MockHttpServletResponse(), chain);
+            assertThat(chain.getRequest()).as(path).isNotNull();
+        }
+    }
+
+    /**
+     * Deny-list: every API-chain path but {@code /admin/**} is checked, so a handler mapped outside
+     * {@code /mcp} cannot skip the agent check. An unregistered agent is refused by the filter (403
+     * -32005) before dispatch; a registered one reaches the dispatcher and gets its 404.
+     */
+    @Test void pathsOutsideMcpAreCheckedToo() throws Exception {
+        for (String path : List.of("/not-mapped", "/mcp/extra", "/api/v1/tools", "/administrator")) {
+            URI uri = URI.create("http://localhost:" + port + path);
+            HttpResponse<String> stranger = send(HttpRequest.newBuilder(uri)
+                    .header("Authorization", "Bearer " + token("acme", "stranger-agent")).GET().build());
+            assertThat(stranger.statusCode()).as(path).isEqualTo(403);
+            assertAgentRefused(stranger);
+
+            HttpResponse<String> registered = send(HttpRequest.newBuilder(uri)
+                    .header("Authorization", "Bearer " + token("acme", "coding-agent")).GET().build());
+            assertThat(registered.statusCode()).as(path).isEqualTo(404);
+        }
     }
 }

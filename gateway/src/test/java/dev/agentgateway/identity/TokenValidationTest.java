@@ -25,7 +25,7 @@ import org.springframework.security.oauth2.server.resource.authentication.Bearer
 
 class TokenValidationTest {
     private final TenantJwtDecoders decoders =
-            new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), TestIdentity.tenant("globex"))));
+            new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), TestIdentity.tenant("globex")), null));
 
     private CallerAuthentication authenticate(String token) {
         return authenticate(decoders, TestIdentity.issuer("acme"), token);
@@ -149,7 +149,7 @@ class TokenValidationTest {
 
     /** Random kids force refetches (key rotation); they must not turn the gateway into a JWKS flooder. */
     @Test void unknownKidRefetchesAreRateLimited() {
-        TenantJwtDecoders fresh = new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("ratelimit"))));
+        TenantJwtDecoders fresh = new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("ratelimit")), null));
         String issuer = TestIdentity.issuer("ratelimit");
         int before = TestIdentity.jwksRequests("ratelimit");
         authenticate(fresh, issuer, TestIdentity.token("ratelimit", "alice", "coding-agent"));
@@ -172,17 +172,24 @@ class TokenValidationTest {
     }
 
     @Test void tenantConfigIsValidatedAtStartup() {
-        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), TestIdentity.tenant("acme"))))
+        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), TestIdentity.tenant("acme")), null))
                 .hasMessageContaining("duplicate tenant id");
         Tenant sameIssuer = new Tenant("acme2", TestIdentity.issuer("acme"), TestIdentity.jwksUri("acme"));
-        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), sameIssuer)))
+        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, List.of(TestIdentity.tenant("acme"), sameIssuer), null))
                 .hasMessageContaining("duplicate tenant issuer");
         assertThatThrownBy(() -> new Tenant("Acme.Corp", "https://x.invalid", URI.create("https://x.invalid/jwks")))
                 .hasMessageContaining("must match");
         assertThatThrownBy(() -> new Tenant("acme", " ", URI.create("https://x.invalid/jwks"))).hasMessageContaining("issuer");
         assertThatThrownBy(() -> new Tenant("acme", "https://x.invalid", null)).hasMessageContaining("jwks-uri");
-        assertThatThrownBy(() -> new IdentityProperties(null, List.of())).hasMessageContaining("resource-id");
-        assertThat(new IdentityProperties(RESOURCE_ID, null).tenants()).isEmpty();
+        assertThatThrownBy(() -> new IdentityProperties(null, List.of(), null)).hasMessageContaining("resource-id");
+        assertThat(new IdentityProperties(RESOURCE_ID, null, null).tenants()).isEmpty();
+        // Admin clients: default gateway-admin-cli; blank entries are configuration errors.
+        assertThat(new IdentityProperties(RESOURCE_ID, null, null).adminClients()).containsExactly("gateway-admin-cli");
+        assertThat(new IdentityProperties(RESOURCE_ID, null, List.of()).adminClients()).isEmpty();
+        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, null, List.of(" ")))
+                .hasMessageContaining("admin-clients");
+        assertThatThrownBy(() -> new IdentityProperties(RESOURCE_ID, null, java.util.Arrays.asList("ok", null)))
+                .hasMessageContaining("admin-clients");
     }
 
     /** Review Focus 1: an unreachable JWKS neither breaks startup nor other tenants, and recovers. */
@@ -192,7 +199,7 @@ class TokenValidationTest {
             port = reserved.getLocalPort();
         }
         Tenant down = new Tenant("down", TestIdentity.issuer("down"), URI.create("http://127.0.0.1:" + port + "/jwks/down"));
-        TenantJwtDecoders withDown = new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(down, TestIdentity.tenant("acme"))));
+        TenantJwtDecoders withDown = new TenantJwtDecoders(new IdentityProperties(RESOURCE_ID, List.of(down, TestIdentity.tenant("acme")), null));
         String token = TestIdentity.token("down", "dave", "coding-agent");
 
         assertThatThrownBy(() -> authenticate(withDown, down.issuer(), token)).isInstanceOf(InvalidBearerTokenException.class);

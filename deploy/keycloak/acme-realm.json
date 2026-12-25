@@ -87,6 +87,7 @@
       "directAccessGrantsEnabled": true,
       "implicitFlowEnabled": false,
       "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
       "frontchannelLogout": false,
       "redirectUris": [
         "http://127.0.0.1:8765/callback"
@@ -125,6 +126,7 @@
       "directAccessGrantsEnabled": true,
       "implicitFlowEnabled": false,
       "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
       "frontchannelLogout": false,
       "redirectUris": [
         "http://127.0.0.1:8765/callback"

@@ -14,16 +14,21 @@
   tenant's issuer. Deny-by-default for every other path and dispatcher type, including the SSE `GET`
   stream and the error page. The inbound token is never logged, kept or forwarded downstream.
 - Agent registry in Postgres (Flyway), keyed by (tenant, client id), checked on every `/mcp` request
-  with no cache: unregistered or revoked agent ⇒ 403 `-32005` before anything is forwarded; registry
-  unreachable ⇒ 503 `-32001` (fail-closed; 3 s connection timeout in the compose profile) (ADR-0006).
+  (and on every other API path except `/admin/**`) with no cache: unregistered or revoked agent ⇒
+  403 `-32005` before anything is forwarded; registry unreachable ⇒ 503 `-32001` (fail-closed; 3 s
+  connection timeout in the compose profile) (ADR-0006).
 - Tenant-scoped admin API `/admin/agents` (register, list, get, revoke, reinstate; realm role
-  `gateway-admin`; tenant always from the admin's token).
+  `gateway-admin` in a token issued to an admin client, `gateway.admin-clients`, default
+  `gateway-admin-cli`, so an agent acting for an admin cannot administer agents or reinstate itself;
+  tenant always from the admin's token). Client ids must start with a letter or digit.
 - MCP sessions bound to the (tenant, user, agent) that created them: anyone else gets the same 404 as
   for an unknown session id. At most 10 live sessions per principal (429 `-32004`) under the global
   cap of 10 000.
 - `docker compose up --build` now also starts Keycloak 26.8.3 (dev mode, demo realms `acme` and
   `globex` imported from `deploy/keycloak/`, `KC_HOSTNAME=http://localhost:8180`) and Postgres 18;
-  `demo/m2-demo.sh` registers an agent, calls a tool as Alice, revokes the agent and shows the 403.
+  `demo/m2-demo.sh` registers an agent (or reinstates it on a re-run), calls a tool as Alice, revokes
+  the agent and shows the 403. The demo agent clients have `fullScopeAllowed: false`, so their tokens
+  carry no realm roles.
 - End-to-end test against a real Keycloak importing the committed realm exports (Testcontainers), so
   the realm configuration (audience mapper, `typ`, `azp`, realm roles) is tested, not assumed.
 

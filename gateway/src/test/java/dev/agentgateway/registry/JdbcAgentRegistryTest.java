@@ -25,6 +25,10 @@ import org.springframework.test.context.DynamicPropertySource;
 @SpringBootTest
 @ActiveProfiles("pgtest")
 class JdbcAgentRegistryTest {
+    /** Owners are users' {@code sub} values (Keycloak: UUIDs), never usernames (spec §6.1). */
+    private static final String ALICE_SUB = "3f2a9c1e-7b4d-4e8a-9f61-2c5d8b0a4e17";
+    private static final String BOB_SUB = "a81d4f0b-56c2-4b9e-8d37-e1f09c6b2a58";
+
     @DynamicPropertySource static void properties(DynamicPropertyRegistry r) {
         TestIdentity.register(r, "acme", "globex");
         TestPostgres.register(r);
@@ -43,7 +47,7 @@ class JdbcAgentRegistryTest {
     }
 
     @Test void registerThenFind() {
-        Agent created = registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
+        Agent created = registry.register("acme", "coding-agent", "Coding agent", ALICE_SUB, "admin");
         assertThat(created.status()).isEqualTo(AgentStatus.ACTIVE);
         assertThat(created.updatedBy()).isEqualTo("admin");
         assertThat(created.createdAt()).isEqualTo(created.updatedAt());
@@ -51,13 +55,13 @@ class JdbcAgentRegistryTest {
         Agent found = registry.find("acme", "coding-agent").orElseThrow();
         assertThat(found).isEqualTo(created);
         assertThat(found.displayName()).isEqualTo("Coding agent");
-        assertThat(found.ownerSub()).isEqualTo("alice");
+        assertThat(found.ownerSub()).isEqualTo(ALICE_SUB);
         assertThat(registry.find("acme", "other-agent")).isEmpty();
     }
 
     @Test void registerTwiceThrowsAgentExists() {
-        registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
-        assertThatThrownBy(() -> registry.register("acme", "coding-agent", "Again", "bob", "admin2"))
+        registry.register("acme", "coding-agent", "Coding agent", ALICE_SUB, "admin");
+        assertThatThrownBy(() -> registry.register("acme", "coding-agent", "Again", BOB_SUB, "admin2"))
                 .isInstanceOf(AgentExistsException.class);
         // The first registration is untouched.
         assertThat(registry.find("acme", "coding-agent").orElseThrow().displayName()).isEqualTo("Coding agent");
@@ -65,7 +69,7 @@ class JdbcAgentRegistryTest {
 
     /** Review Focus 4: the key is (tenant, client): revoking in acme leaves globex's agent active. */
     @Test void sameClientIdInTwoTenantsIsIndependent() {
-        registry.register("acme", "coding-agent", "Acme coder", "alice", "acme-admin");
+        registry.register("acme", "coding-agent", "Acme coder", ALICE_SUB, "acme-admin");
         registry.register("globex", "coding-agent", "Globex coder", "carol", "globex-admin");
 
         registry.setStatus("acme", "coding-agent", AgentStatus.REVOKED, "acme-admin");
@@ -77,7 +81,7 @@ class JdbcAgentRegistryTest {
     }
 
     @Test void setStatusIsIdempotentAndRecordsUpdatedBy() {
-        Agent created = registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
+        Agent created = registry.register("acme", "coding-agent", "Coding agent", ALICE_SUB, "admin");
 
         Agent revoked = registry.setStatus("acme", "coding-agent", AgentStatus.REVOKED, "admin1").orElseThrow();
         assertThat(revoked.status()).isEqualTo(AgentStatus.REVOKED);
@@ -101,7 +105,7 @@ class JdbcAgentRegistryTest {
      * The second call must report the committed REVOKED state, not the status it saw before waiting.
      */
     @Test void concurrentSameStatusSetStatusReturnsTheCommittedState() throws Exception {
-        registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
+        registry.register("acme", "coding-agent", "Coding agent", ALICE_SUB, "admin");
         var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
         try (java.sql.Connection tx = dataSource.getConnection()) {
             tx.setAutoCommit(false);
@@ -132,8 +136,8 @@ class JdbcAgentRegistryTest {
     }
 
     @Test void listIsTenantScopedAndOrdered() {
-        registry.register("acme", "support-agent", "Support", "bob", "admin");
-        registry.register("acme", "coding-agent", "Coding", "alice", "admin");
+        registry.register("acme", "support-agent", "Support", BOB_SUB, "admin");
+        registry.register("acme", "coding-agent", "Coding", ALICE_SUB, "admin");
         registry.register("globex", "billing-agent", "Billing", "carol", "admin");
 
         assertThat(registry.list("acme")).extracting(Agent::clientId).containsExactly("coding-agent", "support-agent");
@@ -157,14 +161,14 @@ class JdbcAgentRegistryTest {
 
         assertThatThrownBy(() -> down.find("acme", "coding-agent")).isInstanceOf(RegistryUnavailableException.class);
         assertThatThrownBy(() -> down.list("acme")).isInstanceOf(RegistryUnavailableException.class);
-        assertThatThrownBy(() -> down.register("acme", "coding-agent", "C", "alice", "admin"))
+        assertThatThrownBy(() -> down.register("acme", "coding-agent", "C", ALICE_SUB, "admin"))
                 .isInstanceOf(RegistryUnavailableException.class);
         assertThatThrownBy(() -> down.setStatus("acme", "coding-agent", AgentStatus.REVOKED, "admin"))
                 .isInstanceOf(RegistryUnavailableException.class);
     }
 
     @Test void statusIsConstrainedInTheSchema() {
-        registry.register("acme", "coding-agent", "Coding agent", "alice", "admin");
+        registry.register("acme", "coding-agent", "Coding agent", ALICE_SUB, "admin");
         assertThatThrownBy(() -> jdbc.sql("update agent set status = 'MAYBE'").update())
                 .hasMessageContaining("status");
         assertThat(List.of(AgentStatus.values())).containsExactly(AgentStatus.ACTIVE, AgentStatus.REVOKED);

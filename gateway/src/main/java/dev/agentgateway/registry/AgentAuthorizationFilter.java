@@ -25,9 +25,9 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * The agent check on every {@code /mcp} request, right after the bearer token is validated: the
- * caller's (tenant, {@code azp}) must be a registered agent with status ACTIVE, read from the
- * registry on every request (no cache, so a revocation applies to the very next request).
+ * The agent check on every request of the API chain except {@code /admin/**}, right after the bearer
+ * token is validated: the caller's (tenant, {@code azp}) must be a registered agent with status
+ * ACTIVE, read from the registry on every request (no cache, so a revocation applies to the very next request).
  *
  * <ul>
  *   <li>Absent or REVOKED ⇒ 403 with JSON-RPC error {@code -32005} "Agent not authorized" (no
@@ -38,15 +38,23 @@ import org.springframework.web.filter.OncePerRequestFilter;
  *       chain) answers it with the 401 challenge. Any other kind of authentication is refused (403).
  * </ul>
  *
+ * <p>The scope is a deny-list on purpose: everything is checked unless it is {@code /admin/**}, which
+ * has its own rule (admin role and admin client, {@code SecurityConfig}) because an admin is a user of
+ * an admin client, not an agent. A handler mapped later outside {@code /mcp} is therefore checked
+ * without anyone remembering to add it here, and an unregistered agent probing unknown paths gets 403,
+ * not 404.
+ *
  * <p>Runs on the async re-dispatch too (the SSE {@code GET /mcp} is re-dispatched when its stream
- * ends), so no dispatch of {@code /mcp} is served without the check. A refusal never writes into a
+ * ends), so no request or async dispatch is served without the check. A refusal never writes into a
  * response that is already committed (e.g. an event stream that has started): it is logged and the
  * request goes no further.
  */
 public class AgentAuthorizationFilter extends OncePerRequestFilter {
     private static final Logger log = LoggerFactory.getLogger(AgentAuthorizationFilter.class);
     private static final Pattern CONTROL = Pattern.compile("\\p{Cntrl}");
-    private static final RequestMatcher MCP = PathPatternRequestMatcher.withDefaults().matcher("/mcp");
+    /** The only paths not checked here; {@code SecurityConfig} authorizes them separately. */
+    public static final String ADMIN_PATHS = "/admin/**";
+    private static final RequestMatcher ADMIN = PathPatternRequestMatcher.withDefaults().matcher(ADMIN_PATHS);
 
     private final AgentRegistry registry;
     private final JsonRpcCodec codec = new JsonRpcCodec();
@@ -57,7 +65,7 @@ public class AgentAuthorizationFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !MCP.matches(request);
+        return ADMIN.matches(request);
     }
 
     @Override
@@ -84,8 +92,9 @@ public class AgentAuthorizationFilter extends OncePerRequestFilter {
             agent = registry.find(identity.tenantId(), identity.agentClientId());
         } catch (RegistryUnavailableException e) {
             // The cause, not the stack trace: during an outage this fires on every request.
-            log.warn("agent registry unavailable, refusing {} /mcp for {}: {}", request.getMethod(),
-                    loggable(identity), e.getCause() != null ? e.getCause().toString() : e.getMessage());
+            log.warn("agent registry unavailable, refusing {} {} for {}: {}", request.getMethod(),
+                    CONTROL.matcher(request.getRequestURI()).replaceAll("?"), loggable(identity),
+                    e.getCause() != null ? e.getCause().toString() : e.getMessage());
             refuse(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, DOWNSTREAM_UNAVAILABLE,
                     "Agent registry unavailable");
             return;

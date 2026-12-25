@@ -144,10 +144,24 @@ class KeycloakEndToEndTest {
         return client.send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    /** The user's real {@code sub} (a Keycloak UUID), from a token of theirs: owners are subs, not usernames. */
+    private static String subOf(String realm, String user) {
+        return claims(agentToken(realm, "coding-agent", user)).get("sub").asString();
+    }
+
+    /** Registers the agent client, owned by the realm's demo user (acme: alice, globex: carol). */
     private void register(String realm, String clientId) throws Exception {
+        String owner = subOf(realm, realm.equals("acme") ? "alice" : "carol");
         HttpResponse<String> r = admin(adminToken(realm), "/admin/agents", MAPPER.writeValueAsString(
-                Map.of("clientId", clientId, "displayName", "Demo " + clientId, "ownerSub", "alice")));
+                Map.of("clientId", clientId, "displayName", "Demo " + clientId, "ownerSub", owner)));
         assertThat(r.statusCode()).as(r.body()).isEqualTo(201);
+        assertThat(MAPPER.readTree(r.body()).get("ownerSub").asString()).isEqualTo(owner).isNotEqualTo("alice");
+    }
+
+    private HttpResponse<String> adminGet(String token, String path) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .header("Authorization", "Bearer " + token).GET();
+        return client.send(b.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> mcp(String token, String session, String body) throws Exception {
@@ -225,6 +239,28 @@ class KeycloakEndToEndTest {
         assertThat(admin.get("azp").asString()).isEqualTo("gateway-admin-cli");
         assertThat(admin.get("typ").asString()).isEqualTo("Bearer");
         assertThat(admin.at("/realm_access/roles").valueStream().map(JsonNode::asString)).contains("gateway-admin");
+    }
+
+    /**
+     * acme-admin logs in through the agent client {@code coding-agent} (the realm allows it): that token
+     * is the agent's, not an admin's. Two independent layers refuse it on {@code /admin/**}: the realm
+     * does not copy realm roles into agent tokens ({@code fullScopeAllowed: false}), and the gateway
+     * requires {@code azp} to be an admin client ({@code gateway.admin-clients}) on top of the role.
+     */
+    @Test void adminUserViaAgentClientIs403OnAdmin() throws Exception {
+        register("acme", "coding-agent");
+        String viaAgent = agentToken("acme", "coding-agent", "acme-admin");
+        JsonNode claims = claims(viaAgent);
+        assertThat(claims.get("azp").asString()).isEqualTo("coding-agent");
+        assertThat(claims.at("/realm_access/roles").valueStream().map(JsonNode::asString))
+                .doesNotContain("gateway-admin");
+
+        assertThat(adminGet(viaAgent, "/admin/agents").statusCode()).isEqualTo(403);
+        assertThat(admin(viaAgent, "/admin/agents/coding-agent/revoke", null).statusCode()).isEqualTo(403);
+        // The same user through the admin client may administer.
+        assertThat(adminGet(adminToken("acme"), "/admin/agents").statusCode()).isEqualTo(200);
+        // And as an agent the token is fine on /mcp: it is a registered agent acting for that user.
+        assertThat(mcp(viaAgent, null, INITIALIZE).statusCode()).isEqualTo(200);
     }
 
     /** The ID token of the same login is signed by the same realm key but is not an access token. */

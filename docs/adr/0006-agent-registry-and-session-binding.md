@@ -25,7 +25,7 @@ ADR-0005 makes every `/mcp` request carry a validated token and turns it into a
 1. **Postgres table `agent`, keyed by (tenant, client id).** The same client id in two tenants is two
    agents; revoking one leaves the other alone. Rows are never deleted: revoke and reinstate are
    status changes (`ACTIVE` / `REVOKED`) recording who changed them and when.
-2. **Checked on every `/mcp` request, with no cache.** `AgentAuthorizationFilter` runs right after
+2. **Checked on every `/mcp` request (in fact every API path but `/admin/**`), with no cache.** `AgentAuthorizationFilter` runs right after
    token validation, on every dispatch (async re-dispatch included), before the controller. A
    revocation therefore applies to the agent's very next request. The lookup is one primary-key read.
 3. **Status semantics.**
@@ -36,6 +36,15 @@ ADR-0005 makes every `/mcp` request carry a validated token and turns it into a
    - Registry unreachable ⇒ **503**, `-32001`: fail closed. An outage is never read as "allowed".
 4. **Tenant-scoped admin API** (`/admin/agents`, realm role `gateway-admin`): an admin manages only
    their own tenant's agents; the tenant comes from their token, never from the request.
+   **The role alone is not enough: the token must also be issued to an admin client** (`azp` in
+   `gateway.admin-clients`, default `gateway-admin-cli`; otherwise 403, as for a non-admin). Keycloak
+   copies a user's realm roles into tokens for *every* client by default (`fullScopeAllowed`), so a
+   token an admin hands to an agent would carry `gateway-admin`: an agent working for an admin could
+   register agents, revoke others and reinstate itself after being revoked, which would make
+   revocation meaningless. Tying admin power to the client the token was issued for makes it the
+   admin's power, not their agents'. The demo realms also set `fullScopeAllowed: false` on the agent
+   clients, so their tokens no longer carry realm roles at all (defence in depth; the gateway does not
+   rely on it). `/admin/**` is the only API path the agent check skips; it has this rule instead.
 
 ### Session binding
 

@@ -21,9 +21,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Tenant-scoped agent administration, reachable only with realm role {@code gateway-admin}
- * ({@code SecurityConfig}). The role carries no tenant, so every operation takes the tenant from the
- * caller's validated token ({@code caller().tenantId()}) and never from the request: an admin cannot
+ * Tenant-scoped agent administration, reachable only with realm role {@code gateway-admin} in a token
+ * issued to one of {@code gateway.admin-clients} ({@code SecurityConfig}). The role carries no tenant,
+ * so every operation takes the tenant from the caller's validated token ({@code caller().tenantId()}) and never from the request: an admin cannot
  * name another tenant, and a client id that belongs to another tenant is simply "not found".
  * The admin's {@code sub} is recorded as {@code updatedBy}.
  *
@@ -37,7 +37,9 @@ public class AdminAgentsController {
     static final int MAX_DISPLAY_NAME = 200;
     static final int MAX_OWNER_SUB = 255;
 
-    private static final java.util.regex.Pattern CLIENT_ID = java.util.regex.Pattern.compile("[A-Za-z0-9._:-]+");
+    /** A letter or digit first, so {@code .} and {@code ..} (path segments no URL can address) are refused. */
+    private static final java.util.regex.Pattern CLIENT_ID = java.util.regex.Pattern.compile(
+            "[A-Za-z0-9][A-Za-z0-9._:-]{0," + (MAX_CLIENT_ID - 1) + "}");
 
     private static final Logger log = LoggerFactory.getLogger(AdminAgentsController.class);
 
@@ -56,7 +58,8 @@ public class AdminAgentsController {
         // Every registered agent must be addressable by /{clientId}/revoke: no '/', ';', '%', '\\',
         // whitespace or control characters (the path variable and the firewall would never match them).
         if (problem == null && !CLIENT_ID.matcher(request.clientId()).matches()) {
-            problem = "clientId may contain only letters, digits, '.', '_', ':' and '-'";
+            problem = "clientId must start with a letter or digit and contain only letters, digits, "
+                    + "'.', '_', ':' and '-'";
         }
         if (problem == null) problem = validate("displayName", request.displayName(), MAX_DISPLAY_NAME);
         if (problem == null) problem = validate("ownerSub", request.ownerSub(), MAX_OWNER_SUB);
