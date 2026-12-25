@@ -13,8 +13,9 @@ services:
       POSTGRES_DB: gateway
       POSTGRES_USER: gateway
       POSTGRES_PASSWORD: demo-only-registry-password
-    # Not published: only the gateway reaches it, over the compose network. No volume: the registry
-    # starts empty on every `up` (the demo registers its agent).
+    # Not published: only the gateway reaches it, over the compose network. No named volume, but the
+    # image's anonymous data volume keeps the registry across `down`/`up`: it is empty again only after
+    # `docker compose down -v` (the demo registers its agent, or reinstates it on a re-run).
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "gateway", "-d", "gateway"]
       interval: 2s

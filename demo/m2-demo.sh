@@ -3,6 +3,9 @@
 # client "coding-agent"; Alice's coding agent initializes, lists tools and reads a file through the
 # gateway; the admin revokes the agent; the same call is then refused with 403.
 #
+# Re-runnable: the registry lives in Postgres until `docker compose down -v`, so on a second run the
+# agent is already registered (and revoked by the previous run). The script then reinstates it.
+#
 # Needs bash, curl and jq. DEMO ONLY: tokens are obtained with the Resource Owner Password grant and
 # the demo-only credentials committed in deploy/keycloak/*.json. Real agents use authorization code +
 # PKCE; the gateway validates the resulting access token the same way.
@@ -48,22 +51,42 @@ step "No token: 401 with a resource_metadata challenge"
 curl -s -o /dev/null -D - -X POST "$GATEWAY/mcp" -H 'Content-Type: application/json' -d '{}' \
     | grep -iE '^(HTTP|www-authenticate)'
 
-step "acme-admin gets a token (client gateway-admin-cli) and registers $AGENT"
-ADMIN=$(token gateway-admin-cli "" acme-admin)
-curl -s -X POST "$GATEWAY/admin/agents" -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-    -d "{\"clientId\":\"$AGENT\",\"displayName\":\"Coding agent\",\"ownerSub\":\"alice\"}" | jq -c .
+# claims <jwt>: the token's payload as JSON (base64url, padding restored for @base64d).
+claims() {
+    jq -R 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | . + ("=" * ((4 - length % 4) % 4)) | @base64d
+           | fromjson' <<<"$1"
+}
 
 step "Alice's token for $AGENT"
 ALICE=$(token "$AGENT" "demo-only-$REALM-$AGENT-secret" alice)
 echo "access token claims:"
-jq -cR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson
-        | {iss, aud, azp, typ, preferred_username}' <<<"$ALICE"
+claims "$ALICE" | jq -c '{iss, aud, azp, typ, sub, preferred_username}'
+# The registry records the owner by sub (a Keycloak UUID); preferred_username is for display only.
+ALICE_SUB=$(claims "$ALICE" | jq -r .sub)
+
+step "acme-admin gets a token (client gateway-admin-cli) and registers $AGENT, owned by Alice's sub"
+ADMIN=$(token gateway-admin-cli "" acme-admin)
+code=$(curl -s -o "$tmp/register" -w '%{http_code}' -X POST "$GATEWAY/admin/agents" \
+    -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+    -d "{\"clientId\":\"$AGENT\",\"displayName\":\"Coding agent\",\"ownerSub\":\"$ALICE_SUB\"}")
+jq -c . "$tmp/register"
+case $code in
+    201) ;;
+    409) echo "already registered (an earlier run; the registry persists until docker compose down -v): reinstating"
+         curl -sf -X POST "$GATEWAY/admin/agents/$AGENT/reinstate" -H "Authorization: Bearer $ADMIN" | jq -c . ;;
+    *) echo "registering $AGENT failed: HTTP $code" >&2; exit 1 ;;
+esac
 
 step "initialize"
 mcp "$ALICE" "" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"m2-demo","version":"1"}}}' \
     | jq -c '{serverInfo: .result.serverInfo, protocolVersion: .result.protocolVersion}'
 status
-SID=$(grep -i '^mcp-session-id:' "$tmp/headers" | cut -d' ' -f2 | tr -d '\r')
+SID=$(grep -i '^mcp-session-id:' "$tmp/headers" | cut -d' ' -f2 | tr -d '\r' || true)
+if [[ -z $SID ]]; then
+    echo "initialize returned no Mcp-Session-Id (HTTP $(cat "$tmp/status")): is $AGENT registered and ACTIVE?" >&2
+    cat "$tmp/raw" >&2; echo >&2
+    exit 1
+fi
 echo "session: $SID"
 mcp "$ALICE" "$SID" '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 

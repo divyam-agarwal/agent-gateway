@@ -42,16 +42,19 @@ This starts, all published on `127.0.0.1` only:
   from `deploy/keycloak/`: **acme** (users `alice`, `bob`, `acme-admin`; agent clients `coding-agent`,
   `support-agent`; admin client `gateway-admin-cli`) and **globex** (users `carol`, `globex-admin`;
   agent client `coding-agent`; `gateway-admin-cli`);
-- Postgres 18 for the gateway's agent registry (not published; empty on every `up`);
+- Postgres 18 for the gateway's agent registry (not published; kept across `up`/`down`, empty again
+  after `docker compose down -v`);
 - behind the gateway: `fs`, the official filesystem MCP server
   (`@modelcontextprotocol/server-filesystem@2.5.0`, stdio, a child process of the gateway) serving
   `demo/workspace` read-only at `/workspace`, and `crm`, the mock CRM MCP server (Streamable HTTP,
   not published). Their tools are offered as `fs.<tool>` and `crm.<tool>`.
 
-`demo/m2-demo.sh` gets an admin token for `acme-admin` and registers `coding-agent` with the admin
-API, gets Alice's token for `coding-agent`, then `initialize`, `tools/list` and
+`demo/m2-demo.sh` gets Alice's token for `coding-agent`, gets an admin token for `acme-admin`
+(client `gateway-admin-cli`) and registers `coding-agent` with the admin API, owned by Alice's `sub`
+(reinstating it instead if an earlier run already registered it), then `initialize`, `tools/list` and
 `fs.read_text_file` on `/workspace/src/hello.txt` through the gateway; then the admin revokes the
-agent and the same call is refused with HTTP 403 (`-32005`) before anything is forwarded.
+agent and the same call is refused with HTTP 403 (`-32005`) before anything is forwarded. The script
+can be re-run without `docker compose down -v`.
 
 What the gateway enforces (ADR-0005, ADR-0006):
 
@@ -62,7 +65,9 @@ What the gateway enforces (ADR-0005, ADR-0006):
 - The calling agent (`azp`) must be registered and active in the caller's tenant (else 403); each MCP
   session belongs to the (tenant, user, agent) that created it (anyone else gets 404); at most 10 live
   sessions per principal.
-- `/admin/agents` needs the realm role `gateway-admin` and only ever acts on the admin's own tenant.
+- `/admin/agents` needs the realm role `gateway-admin` in a token issued to an admin client
+  (`azp` in `gateway.admin-clients`, default `gateway-admin-cli`; else 403) and only ever acts on the
+  admin's own tenant. An admin's token obtained through an agent client is the agent's, not an admin's.
 
 > **Demo-only credentials.** Every password and client secret in `deploy/keycloak/*.json` and
 > `docker-compose.yml` is a public `demo-only-…` placeholder (user `alice` has password
